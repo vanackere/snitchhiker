@@ -50,6 +50,10 @@ const SCENARIOS: &[Scenario] = &[
         "queue/unbound-with-bypass-fails-open",
         queue::unbound_with_bypass_fails_open,
     ),
+    (
+        "queue/goes-on-after-overflow",
+        queue::goes_on_after_overflow,
+    ),
     ("attribution/tcp-v4", attribution::tcp_v4),
     ("attribution/tcp-v6", attribution::tcp_v6),
     ("attribution/udp-sendto", attribution::udp_sendto),

@@ -10,7 +10,7 @@ use std::os::fd::AsFd as _;
 use netlink_sys::{Socket as RawSocket, SocketAddr, protocols::NETLINK_NETFILTER};
 
 use crate::netlink::{
-    AF_UNSPEC, NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NLM_F_ACK, NLMSG_ERROR, Writer, ack_error,
+    AF_UNSPEC, ENOBUFS, NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NLM_F_ACK, NLMSG_ERROR, Writer, ack_error,
     attributes, messages,
 };
 
@@ -136,6 +136,10 @@ impl Queue {
             w.u32_be(NFQA_CFG_MASK, NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_UID_GID);
             w.u32_be(NFQA_CFG_FLAGS, NFQA_CFG_F_UID_GID);
         })?;
+        // The kernel drops and counts the packets the receive buffer has no room for. Without this it would also fail
+        // the next read, and drop every packet until the buffer is empty. Only now: losing an acknowledgement of the
+        // configuration must fail the bind.
+        queue.socket.set_no_enobufs(true)?;
         Ok(queue)
     }
 
@@ -171,10 +175,17 @@ impl Queue {
         }
     }
 
-    /// Blocks until the kernel sends packets, and returns them (often one, sometimes a burst).
+    /// Blocks until the kernel sends packets, and returns them (often one, sometimes a burst; none when the wait was
+    /// interrupted or the receive buffer overflowed, which only loses the packets it had no room for).
     pub fn receive(&mut self) -> io::Result<impl Iterator<Item = Packet<'_>>> {
         self.receive.clear();
-        self.socket.recv(&mut self.receive, 0)?;
+        match self.socket.recv(&mut self.receive, 0) {
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    || error.raw_os_error() == Some(ENOBUFS) => {}
+            Err(error) => return Err(error),
+        }
         Ok(parse(&self.receive))
     }
 

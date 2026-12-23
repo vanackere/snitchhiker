@@ -17,7 +17,7 @@ workspace = true
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.23.1"
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
-nix = { version = "0.32.0", features = ["user", "fs"] }
+nix = { version = "0.32.0", features = ["user", "fs", "poll"] }
 serde_json = "1.0.154"
 snitchhiker-client = { version = "0.1.0", path = "../client", features = ["remote"] }
 snitchhiker-core = { version = "0.1.0", path = "../core" }

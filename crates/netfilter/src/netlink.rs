@@ -30,6 +30,9 @@ pub const NFNL_SUBSYS_NFTABLES: u16 = 10;
 pub const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 pub const NFNL_MSG_BATCH_END: u16 = 0x11;
 
+/// The error of a read after the receive buffer overflowed.
+pub const ENOBUFS: i32 = 105;
+
 pub const AF_UNSPEC: u8 = 0;
 pub const NFPROTO_INET: u8 = 1;
 

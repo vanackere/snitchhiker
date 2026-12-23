@@ -2,15 +2,17 @@
 //! to fail open).
 
 use std::net::TcpListener;
+use std::os::fd::AsFd;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use snitchhiker_netfilter::netlink::{Socket, Writer};
 use snitchhiker_netfilter::nftables::{Table, encode_install, encode_remove};
-use snitchhiker_netfilter::queue::{Queue, Verdict};
+use snitchhiker_netfilter::queue::{Queue, START, Verdict};
 
 use crate::util::check;
 
@@ -202,4 +204,86 @@ pub fn unbound_with_bypass_fails_open() -> Result<(), String> {
         "with bypass, a connection didn't go through with no daemon",
         &format!("{took:?}"),
     )
+}
+
+/// New UDP flows with large payloads, more than a queue's socket has room for. A socket sends until its own buffer is
+/// full of held packets, 100 at most.
+const FLOOD: &str = "import socket
+for _ in range(400):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    for port in range(20000, 20100):
+        try: s.sendto(b'x' * 8000, ('127.0.0.1', port))
+        except BlockingIOError: break
+        except OSError: pass";
+
+/// Packets queue 0 couldn't deliver, its socket's receive buffer being full.
+fn lost() -> u64 {
+    std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue")
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|fields| fields.first() == Some(&"0"))
+        .and_then(|fields| fields.get(6)?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Accepts a new connection to `port` and drops the rest of what is queued; whether the connection came within `wait`.
+fn accept_only(queue: &mut Queue, port: u16, wait: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        let timeout = PollTimeout::try_from(left).map_err(|e| e.to_string())?;
+        let mut fds = [PollFd::new(queue.as_fd(), PollFlags::POLLIN)];
+        if poll(&mut fds, timeout).map_err(|e| format!("poll: {e}"))? == 0 {
+            return Ok(false);
+        }
+        let mut decided = Vec::new();
+        for packet in queue.receive().map_err(|e| format!("receive: {e}"))? {
+            let wanted = packet.payload.get(9) == Some(&6)
+                && packet.payload.get(22..24) == Some(&port.to_be_bytes()[..]);
+            decided.push((packet.id, wanted));
+        }
+        for &(id, wanted) in &decided {
+            let verdict = if wanted {
+                Verdict::Accept
+            } else {
+                Verdict::Drop
+            };
+            queue
+                .verdict(id, verdict)
+                .map_err(|e| format!("verdict: {e}"))?;
+        }
+        if decided.iter().any(|&(_, wanted)| wanted) {
+            return Ok(true);
+        }
+    }
+}
+
+/// An unprivileged program can overflow the queue's socket; the queue goes on.
+pub fn goes_on_after_overflow() -> Result<(), String> {
+    let mut queue = Queue::bind_copying(0, START).map_err(|e| format!("binding queue 0: {e}"))?;
+    let _table = Installed::new(true)?;
+    let Output { status, stderr, .. } = Command::new("runuser")
+        .args(["-u", "mallory", "--", "python3", "-c", FLOOD])
+        .output()
+        .map_err(|e| format!("runuser: {e}"))?;
+    let stderr = String::from_utf8_lossy(&stderr);
+    check(status.success(), "the flood failed", &stderr)?;
+    let lost = lost();
+    check(lost > 0, "the socket didn't overflow", "0 packets lost")?;
+
+    let (_listener, port) = listener()?;
+    // What the flood left, first.
+    accept_only(&mut queue, port, Duration::from_millis(500))?;
+    let connecting = thread::spawn(move || connect_as_mallory(port, Duration::from_secs(3)));
+    let held = accept_only(&mut queue, port, Duration::from_secs(5))?;
+    let (took, connected) = connecting
+        .join()
+        .map_err(|_| "the connecting thread panicked".to_owned())??;
+    let found = format!("{lost} packets lost, connected {connected} after {took:?}");
+    check(held, "a later connection wasn't held", &found)?;
+    check(connected, "a later connection wasn't accepted", &found)
 }
