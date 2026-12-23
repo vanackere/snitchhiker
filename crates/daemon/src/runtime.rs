@@ -240,7 +240,7 @@ impl Daemon {
                 .name(format!("queue-{number}"))
                 .spawn(move || {
                     if let Err(error) = decide_loop(&shared, queue, offset) {
-                        error!(%error, queue = number, "deciding thread stopped");
+                        queue_lost(number, None, &error);
                     }
                 })?;
         }
@@ -251,7 +251,7 @@ impl Daemon {
                 .name("dns".to_owned())
                 .spawn(move || {
                     if let Err(error) = dns_loop(&shared, queue) {
-                        error!(%error, "learning names stopped");
+                        queue_lost(number, None, &error);
                     }
                 })?;
         }
@@ -1169,6 +1169,14 @@ fn queue_error(number: u16) -> impl Fn(std::io::Error) -> Error {
             Error::Io(error)
         }
     }
+}
+
+/// Ends the daemon, for the service to restart it: a queue nobody reads would hold its packets forever while a verdict
+/// writer keeps it bound, and let them pass once unbound, if its table has bypass. `netns` is the network namespace's
+/// inode, for a queue in another than the host's.
+pub fn queue_lost(number: u16, netns: Option<u64>, error: &Error) -> ! {
+    error!(%error, queue = number, netns, "a queue's thread failed: stopping");
+    std::process::exit(1)
 }
 
 /// The daemon's table, as its configuration has it.

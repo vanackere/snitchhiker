@@ -294,9 +294,12 @@ fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> 
         &ended,
         (writer, netns),
     );
+    if let Err(error) = served {
+        crate::runtime::queue_lost(table.queue, Some(inode), &error.into());
+    }
     shared.broker.remove_writer(writer);
     debug!(inode, "a network namespace is let go");
-    served
+    Ok(())
 }
 
 fn serve(
