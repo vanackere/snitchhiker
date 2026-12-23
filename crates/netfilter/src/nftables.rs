@@ -6,8 +6,8 @@
 //! of every table before adding a set element).
 
 use crate::netlink::{
-    AF_UNSPEC, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NFTABLES, NFPROTO_INET,
-    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, Writer,
+    AF_UNSPEC, ENOBUFS, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NFTABLES,
+    NFPROTO_INET, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, Writer,
 };
 
 const NFT_MSG_NEWTABLE: u16 = 0;
@@ -901,30 +901,42 @@ impl Monitor {
         })
     }
 
-    /// Reads what the kernel announced; whether the table `name` was deleted.
-    pub fn deleted(&mut self, name: &str) -> std::io::Result<bool> {
-        self.deleted_any(&[name])
+    /// Reads what the kernel announced; whether any of the tables `names` was deleted, or may have been.
+    pub fn deleted_any(&mut self, names: &[&str]) -> std::io::Result<bool> {
+        Ok(self.deletions(names)? != Some(0))
     }
 
-    /// Reads what the kernel announced; whether any of the tables `names` was deleted.
-    pub fn deleted_any(&mut self, names: &[&str]) -> std::io::Result<bool> {
+    /// Reads what the kernel announced: how many deletions of the `inet` tables `names`. None when announcements were lost,
+    /// the receive buffer having overflowed.
+    pub fn deletions(&mut self, names: &[&str]) -> std::io::Result<Option<usize>> {
         self.receive.clear();
-        self.socket.recv(&mut self.receive, 0)?;
-        let mut deleted = false;
+        match self.socket.recv(&mut self.receive, 0) {
+            Err(error) if error.raw_os_error() == Some(ENOBUFS) => {
+                // This socket would lose more, without another error, until its buffer is empty. A new one gets
+                // whatever is announced from here on.
+                *self = Self::open()?;
+                return Ok(None);
+            }
+            received => received?,
+        };
+        let mut deleted: usize = 0;
         for message in crate::netlink::messages(&self.receive) {
-            if message.kind != (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELTABLE {
+            if message.kind != (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELTABLE
+                || message.body.first() != Some(&NFPROTO_INET)
+            {
                 continue;
             }
             let body = message
                 .body
                 .get(crate::netlink::NFGENMSG_LEN..)
                 .unwrap_or_default();
-            deleted |= crate::netlink::attributes(body).any(|(kind, value)| {
+            let ours = crate::netlink::attributes(body).any(|(kind, value)| {
                 let value = value.strip_suffix(&[0]).unwrap_or(value);
                 kind == NFTA_TABLE_NAME && names.iter().any(|name| value == name.as_bytes())
             });
+            deleted = deleted.saturating_add(usize::from(ours));
         }
-        Ok(deleted)
+        Ok(Some(deleted))
     }
 }
 

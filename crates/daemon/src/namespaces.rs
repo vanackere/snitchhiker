@@ -312,6 +312,8 @@ fn serve(
     let mut processes = crate::process::ProcessCache::new(shared.host);
     let mut senders = crate::forward::Senders::default();
     let mut verdicts: Vec<(u32, Verdict)> = Vec::with_capacity(64);
+    // The deletions still to be announced that are the daemon's own: each install starts with one.
+    let mut own: usize = 1;
     loop {
         let (packets, tampered, ended) = {
             let mut fds = [
@@ -326,19 +328,40 @@ fn serve(
         if ended {
             return Ok(());
         }
-        if tampered && monitor.deleted(&table.name)? {
+        // Counted rather than the table looked for: one of the same name could have replaced it.
+        let removed = if !tampered {
+            None
+        } else if let Some(deletions) = monitor.deletions(&[&table.name])? {
+            let others = deletions > own;
+            own = own.saturating_sub(deletions);
+            others.then_some(true)
+        } else {
+            // One of the announcements lost may have been a deletion: the table is installed again whatever is there.
+            own = 0;
+            Some(crate::runtime::table_missing(&table.name))
+        };
+        if let Some(missing) = removed {
             let put_back = install(table);
-            daemon.raise(&crate::alerts::NewAlert {
-                kind: "table_removed",
-                title: "Something in a container removed the daemon's nftables table there"
-                    .to_owned(),
-                body: match &put_back {
-                    Ok(()) => "It was put back. A process in the container holds CAP_NET_ADMIN."
+            if put_back.is_ok() {
+                own = own.saturating_add(1);
+            }
+            if missing {
+                daemon.raise(&crate::alerts::NewAlert {
+                    kind: "table_removed",
+                    title: "Something in a container removed the daemon's nftables table there"
                         .to_owned(),
-                    Err(error) => format!("Putting it back failed: {error}"),
-                },
-                rule: None,
-            });
+                    body: match &put_back {
+                        Ok(()) => {
+                            "It was put back. A process in the container holds CAP_NET_ADMIN."
+                                .to_owned()
+                        }
+                        Err(error) => format!("Putting it back failed: {error}"),
+                    },
+                    rule: None,
+                });
+            } else if let Err(error) = &put_back {
+                warn!(%error, netns, "installing the table again in a network namespace");
+            }
         }
         if !packets {
             continue;

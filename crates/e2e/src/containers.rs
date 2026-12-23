@@ -498,6 +498,16 @@ pub fn a_named_namespaces_traffic_is_decided_inside_it() -> Result<(), String> {
     };
     curl(9100);
     curl(9101);
+    let nft = |commands: &str| run("ip", &["netns", "exec", "e2e-ns", "nft", commands]);
+    // The daemon's table is of the inet family: another's of that name is none of its business.
+    let other = nft("add table ip snitchhiker").and_then(|_| nft("delete table ip snitchhiker"));
+    thread::sleep(Duration::from_millis(500));
+    let alerts = daemon.cli(&["alerts"])?;
+    // An empty table of the same name in place of the daemon's.
+    let replaced = nft("delete table inet snitchhiker; add table inet snitchhiker");
+    thread::sleep(Duration::from_millis(500));
+    let restored = nft("list table inet snitchhiker");
+    let told = daemon.cli(&["alerts"])?;
     run("ip", &["netns", "del", "e2e-ns"])?;
     thread::sleep(Duration::from_millis(500));
     let denied = decisions(&daemon, "127.0.0.1:9100")?;
@@ -524,6 +534,19 @@ pub fn a_named_namespaces_traffic_is_decided_inside_it() -> Result<(), String> {
             || log.contains("deciding inside a network namespace"),
         "the daemon didn't start deciding inside the namespace",
         &found,
+    )?;
+    // Its own installing of the table there is announced as a deletion too.
+    check(
+        other.is_ok() && !alerts.contains("table_removed"),
+        "the daemon took its own table, or one of another family, for one that was removed",
+        &format!("{other:?}\n{alerts}"),
+    )?;
+    check(
+        replaced.is_ok()
+            && restored.as_ref().is_ok_and(|table| table.contains("queue"))
+            && told.contains("table_removed"),
+        "the table replaced inside the namespace wasn't put back, or nobody was told",
+        &format!("replaced: {replaced:?}\nrestored: {restored:?}\n{told}"),
     )
 }
 

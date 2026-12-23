@@ -471,10 +471,6 @@ impl Daemon {
                     match monitor.deleted_any(&names) {
                         Ok(true) => daemon.check_tables(),
                         Ok(false) => {}
-                        // Announcements were lost (the socket's buffer overflowed): one may have been a deletion.
-                        Err(error) if error.raw_os_error() == Some(nix::libc::ENOBUFS) => {
-                            daemon.check_tables();
-                        }
                         Err(error) => {
                             warn!(%error, "following the nftables changes; removed tables are no longer put back");
                             return;
@@ -486,19 +482,12 @@ impl Daemon {
     }
 
     fn check_tables(&self) {
-        let missing = |name: &str| {
-            let mut writer = Writer::new();
-            let sequence = encode_get_table(&mut writer, name, 1);
-            Socket::open()
-                .and_then(|mut socket| socket.transact(&writer, sequence, sequence))
-                .is_err_and(|e| e.raw_os_error() == Some(2))
-        };
-        if missing(&self.table.name) {
+        if table_missing(&self.table.name) {
             let put_back = install(&self.table);
             self.raise_table_removed("the daemon's", &put_back);
         }
         let firewall = self.store().system_firewall();
-        if firewall.as_ref().is_ok_and(|f| f.enabled) && missing(crate::system::TABLE) {
+        if firewall.as_ref().is_ok_and(|f| f.enabled) && table_missing(crate::system::TABLE) {
             let put_back = self
                 .apply_system()
                 .map_err(|e| std::io::Error::other(e.to_string()));
@@ -1215,6 +1204,16 @@ fn install(table: &Table) -> std::io::Result<()> {
     let mut writer = Writer::new();
     let batch = encode_install(&mut writer, table, 1);
     socket.transact(&writer, batch.first, batch.last)
+}
+
+/// Whether there is no table `name` in this thread's network namespace.
+#[must_use]
+pub fn table_missing(name: &str) -> bool {
+    let mut writer = Writer::new();
+    let sequence = encode_get_table(&mut writer, name, 1);
+    Socket::open()
+        .and_then(|mut socket| socket.transact(&writer, sequence, sequence))
+        .is_err_and(|e| e.raw_os_error() == Some(nix::libc::ENOENT))
 }
 
 /// Takes the daemon's tables out (its own, `name`, and the system firewall's), saying what it couldn't. Removing a
