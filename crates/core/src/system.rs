@@ -218,7 +218,7 @@ impl Firewall {
     /// Checks what the kernel would refuse, or what would never match.
     pub fn validate(&self) -> Result<(), Invalid> {
         for (i, rule) in self.rules.iter().enumerate() {
-            let n = i + 1;
+            let n = i.saturating_add(1);
             let ports = rule.source_ports.is_some() || rule.destination_ports.is_some();
             if ports && !matches!(rule.protocol, Some(TCP | UDP)) {
                 return Err(Invalid::PortsWithoutProtocol(n));

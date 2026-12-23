@@ -82,7 +82,7 @@ impl Blocklist {
                 false
             };
             if !ok {
-                parsed.invalid += 1;
+                parsed.invalid = parsed.invalid.saturating_add(1);
                 if parsed.first_invalid.is_none() {
                     parsed.first_invalid = Some(line.chars().take(120).collect());
                 }
@@ -90,7 +90,8 @@ impl Blocklist {
         }
         parsed.list.v4 = merge(v4);
         parsed.list.v6 = merge(v6);
-        parsed.entries = parsed.list.domains.len() + parsed.list.v4.len() + parsed.list.v6.len();
+        let Blocklist { domains, v4, v6 } = &parsed.list;
+        parsed.entries = [domains.len(), v4.len(), v6.len()].iter().sum();
         parsed
     }
 

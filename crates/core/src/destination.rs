@@ -30,12 +30,12 @@ impl HostPattern {
         let host = host.strip_suffix('.').unwrap_or(host);
         match self {
             Self::Exact(name) => host.eq_ignore_ascii_case(name),
-            Self::Subdomains(suffix) => {
-                host.len() > suffix.len()
-                    && host
-                        .get(host.len() - suffix.len()..)
-                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
-            }
+            Self::Subdomains(suffix) => host
+                .len()
+                .checked_sub(suffix.len())
+                .filter(|at| *at > 0)
+                .and_then(|at| host.get(at..))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix)),
             // Compiled and matched by the engine; uncompiled, a regular expression matches nothing.
             Self::Regex(_) => false,
         }

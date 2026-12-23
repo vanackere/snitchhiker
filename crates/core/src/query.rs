@@ -133,6 +133,10 @@ const KEYS: [&str; 22] = [
     "notes",
 ];
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "positions in the query, at most its length"
+)]
 fn lex(query: &str) -> Result<Vec<Token>, QueryError> {
     let bytes = query.as_bytes();
     let mut tokens = Vec::new();
@@ -187,6 +191,10 @@ fn lex(query: &str) -> Result<Vec<Token>, QueryError> {
 }
 
 /// A word starting at `start`: a term, free text or `OR`. Returns it and where it ends.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "positions in the query, at most one past its end"
+)]
 fn word(query: &str, start: usize) -> Result<(Token, usize), QueryError> {
     let bytes = query.as_bytes();
     // The key: letters up to an operator.
@@ -232,6 +240,10 @@ fn word(query: &str, start: usize) -> Result<(Token, usize), QueryError> {
 }
 
 /// A value at `start`, quoted or up to whitespace or a closing parenthesis. Returns it and where it ends.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "positions in the query, at most its length"
+)]
 fn value(query: &str, start: usize) -> Result<(String, usize), QueryError> {
     let bytes = query.as_bytes();
     if bytes.get(start) == Some(&b'"') {
@@ -328,6 +340,10 @@ impl Parser<'_> {
         self.tokens.get(self.at)
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "at most the number of tokens"
+    )]
     fn or(&mut self) -> Result<Expr, QueryError> {
         let mut any = vec![self.and()?];
         while let Some(Token {
@@ -365,6 +381,10 @@ impl Parser<'_> {
         })
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "at is at most the number of tokens, depth one past MAX_DEPTH"
+    )]
     fn unary(&mut self) -> Result<Expr, QueryError> {
         let Some(token) = self.peek().cloned() else {
             return Err(error("expected a term", self.end..self.end));
@@ -425,6 +445,10 @@ impl Parser<'_> {
 /// Whether `pattern` matches `value`: with `*` (any run) or `?` (one character), as a glob over the whole value;
 /// otherwise anywhere in it. Case is ignored.
 #[must_use]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "positions in the pattern and the value, at most their lengths"
+)]
 pub fn glob(pattern: &str, value: &str) -> bool {
     let pattern = pattern.to_lowercase();
     let value = value.to_lowercase();
@@ -608,7 +632,7 @@ fn indexed(pattern: &str) -> bool {
 
 /// A LIKE pattern finding `text` anywhere.
 fn like(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
+    let mut out = String::with_capacity(text.len().saturating_add(2));
     out.push('%');
     for c in text.chars() {
         if matches!(c, '%' | '_' | '\\') {
@@ -899,7 +923,7 @@ fn size(value: &str) -> Option<u64> {
     let number = if multiple == 1 {
         lower
     } else {
-        lower.get(..lower.len() - 1)?
+        lower.get(..lower.len().checked_sub(1)?)?
     };
     number.parse::<u64>().ok()?.checked_mul(multiple)
 }
@@ -908,7 +932,7 @@ fn size(value: &str) -> Option<u64> {
 fn time(value: &str, now_ms: u64) -> Option<u64> {
     if let Some(ago) = value.strip_prefix('-') {
         let unit = ago.chars().last()?;
-        let number: u64 = ago.get(..ago.len() - unit.len_utf8())?.parse().ok()?;
+        let number: u64 = ago.strip_suffix(unit)?.parse().ok()?;
         let ms = match unit {
             's' => 1_000,
             'm' => 60_000,
@@ -940,11 +964,19 @@ fn time(value: &str, now_ms: u64) -> Option<u64> {
         return None;
     }
     let days = days_from_civil(year, month, day);
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the year and the clock were checked above: well within an i64"
+    )]
     let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
     u64::try_from(seconds).ok()?.checked_mul(1_000)
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm).
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "the caller checked the year, month and day"
+)]
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);

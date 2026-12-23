@@ -42,8 +42,8 @@ fn segment(segment: &str) -> String {
     }
     // AppImages are mounted at /tmp/.mount_<up to 6 characters of the name><6 random characters>.
     if let Some(name) = segment.strip_prefix(".mount_")
-        && name.len() > 6
-        && let Some(stem) = name.get(..name.len() - 6)
+        && let Some(end) = name.len().checked_sub(6).filter(|end| *end > 0)
+        && let Some(stem) = name.get(..end)
     {
         return format!(".mount_{stem}*");
     }
@@ -67,7 +67,7 @@ fn segment(segment: &str) -> String {
             } else {
                 out.push(part);
             }
-            index += 1;
+            index = index.saturating_add(1);
         }
         if changed {
             return out.join("-");

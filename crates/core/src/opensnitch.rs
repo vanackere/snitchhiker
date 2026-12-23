@@ -374,7 +374,7 @@ fn address_shape(regex: &str) -> Option<Vec<String>> {
             for (slot, octet) in address.iter_mut().zip(&octets) {
                 *slot = *octet;
             }
-            let length = u8::try_from(octets.len() * 8).ok()?;
+            let length = u8::try_from(octets.len().saturating_mul(8)).ok()?;
             let net = ipnet::Ipv4Net::new(address.into(), length).ok()?;
             return Some(vec![net.to_string()]);
         }

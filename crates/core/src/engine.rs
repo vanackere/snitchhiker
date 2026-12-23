@@ -665,9 +665,12 @@ fn expand(network: &Network) -> Vec<IpNet> {
 
 fn specificity(condition: &Compiled) -> u32 {
     match condition {
-        Compiled::Exe(p) | Compiled::App(p) | Compiled::Cmdline(p) | Compiled::Parent(p) => {
-            p.iter().map(Pattern::specificity).min().unwrap_or(0) * 10
-        }
+        Compiled::Exe(p) | Compiled::App(p) | Compiled::Cmdline(p) | Compiled::Parent(p) => p
+            .iter()
+            .map(Pattern::specificity)
+            .min()
+            .unwrap_or(0)
+            .saturating_mul(10),
         Compiled::Host(p) => p.iter().map(HostMatcher::specificity).min().unwrap_or(0),
         Compiled::Net(nets) => nets
             .iter()
@@ -681,7 +684,12 @@ fn specificity(condition: &Compiled) -> u32 {
         | Compiled::ContainerImage(p)
         | Compiled::ContainerCompose(p)
         | Compiled::VmName(p)
-        | Compiled::NetnsName(p) => p.iter().map(Pattern::specificity).min().unwrap_or(0) * 5,
+        | Compiled::NetnsName(p) => p
+            .iter()
+            .map(Pattern::specificity)
+            .min()
+            .unwrap_or(0)
+            .saturating_mul(5),
         Compiled::ContainerId(_) | Compiled::VmUuid(_) => 50,
         Compiled::ContainerLabel(_) => 20,
         // Like a domain and everything under it.

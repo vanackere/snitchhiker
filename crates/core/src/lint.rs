@@ -183,7 +183,7 @@ fn mergeable(
         if merged_away.contains(&older.id) {
             continue;
         }
-        for newer in candidates.iter().skip(i + 1) {
+        for newer in candidates.iter().skip(i.saturating_add(1)) {
             if merged_away.contains(&newer.id)
                 || (
                     older.folder,
@@ -351,12 +351,11 @@ fn host_covers(broad: &HostPattern, narrow: &HostPattern) -> bool {
         _ if broad == narrow => true,
         HostPattern::Exact(name) => broad.matches(name),
         HostPattern::Subdomains(suffix) => match broad {
-            HostPattern::Subdomains(wider) => {
-                suffix.len() >= wider.len()
-                    && suffix
-                        .get(suffix.len() - wider.len()..)
-                        .is_some_and(|tail| tail.eq_ignore_ascii_case(wider))
-            }
+            HostPattern::Subdomains(wider) => suffix
+                .len()
+                .checked_sub(wider.len())
+                .and_then(|at| suffix.get(at..))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(wider)),
             HostPattern::Exact(_) | HostPattern::Regex(_) => false,
         },
         HostPattern::Regex(_) => false,
