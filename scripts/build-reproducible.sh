@@ -7,7 +7,8 @@
 # directory (out/reproducible by default). --verify builds them a second time in the same image, from a clean copy at
 # another path and with no crate cached, and fails if a byte differs: the second build is then left in differs/ there.
 # SNITCHHIKER_BINS limits the binaries; SNITCHHIKER_VERSION_SUFFIX is part of the daemon's and snitchhiker-remote's
-# version, as in every build. Needs Docker with BuildKit: in CI or in a VM of e2e/, not on a development machine.
+# version, as in every build. Uses vk (virtkit, a microVM) if there is one, or Docker with BuildKit
+# (SNITCHHIKER_BUILDER=docker forces it): in CI or in a VM of e2e/, not on a development machine.
 set -euo pipefail
 
 verify=
@@ -36,7 +37,11 @@ done
 
 commit=$(git rev-parse HEAD)
 [[ -z $(git status --porcelain) ]] || echo "note: changes that aren't committed are not built" >&2
-image=$(git archive "${commit}" build/Dockerfile rust-toolchain.toml | docker build -q -f build/Dockerfile -)
+builder=${SNITCHHIKER_BUILDER:-$(command -v vk >/dev/null && echo vk || echo docker)}
+[[ ${builder} == vk || ${builder} == docker ]] || { echo "unknown builder: ${builder}" >&2 && exit 2; }
+if [[ ${builder} == docker ]]; then
+  image=$(git archive "${commit}" build/Dockerfile rust-toolchain.toml | docker build -q -f build/Dockerfile -)
+fi
 
 # Runs in the image, in the sources: builds each of the packages given.
 # shellcheck disable=SC2016
@@ -62,6 +67,14 @@ build() {
   local sources=$1 path=$2
   mkdir -p "${sources}"
   git archive "${commit}" | tar -x -C "${sources}"
+  if [[ ${builder} == vk ]]; then
+    vk run -q --file "${sources}/build/Dockerfile" --context "${sources}" --net \
+      --cpus "${SNITCHHIKER_BUILD_CPUS:-host}" --mem "${SNITCHHIKER_BUILD_MEMORY:-8G}" \
+      --env HOME=/tmp --env SOURCE_DATE_EPOCH=0 \
+      --env SNITCHHIKER_VERSION_SUFFIX="${SNITCHHIKER_VERSION_SUFFIX:-}" \
+      -v "${sources}:${path}" -- bash -c "cd ${path} || exit"$'\n'"${inside}" build "${packages[@]}"
+    return
+  fi
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e SOURCE_DATE_EPOCH=0 \
     -e SNITCHHIKER_VERSION_SUFFIX="${SNITCHHIKER_VERSION_SUFFIX:-}" \
     -v "${sources}:${path}" -w "${path}" "${image}" bash -c "${inside}" build "${packages[@]}"
