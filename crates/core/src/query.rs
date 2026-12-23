@@ -925,7 +925,12 @@ fn time(value: &str, now_ms: u64) -> Option<u64> {
     let (date, clock) = value.split_once('T').unwrap_or((value, "00:00"));
     let mut d = date.split('-').map(str::parse::<i64>);
     let (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d.next().is_some()
+        // The last year u64 milliseconds reach.
+        || !(1970..=584_556_019).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
     let mut c = clock.split(':').map(str::parse::<i64>);
@@ -1281,6 +1286,15 @@ mod tests {
         assert!(!glob("a*b*c", "aXXbYY"));
         assert!(glob("**", ""));
         assert_eq!(time("2026-11-15", 0), Some(1_794_700_800_000));
+        assert_eq!(time("10000-01-01", 0), Some(253_402_300_800_000));
+        assert_eq!(
+            time("584556019-04-03T14:25:51", 0),
+            Some(18_446_744_073_709_551_000)
+        );
+        assert_eq!(time("584556019-04-03T14:25:52", 0), None);
+        // The year whose milliseconds would come back to a small number.
+        assert_eq!(time("584554051224-01-01", 0), None);
+        assert_eq!(time("9223372036854775807-01-01", 0), None);
         assert_eq!(time("2026-11-15T10:00", 0), Some(1_794_736_800_000));
         assert_eq!(time("-2h", 3 * 3_600_000), Some(3_600_000));
         assert_eq!(time("2026-13-01", 0), None);
