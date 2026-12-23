@@ -326,8 +326,8 @@ impl Prefix {
             .iter()
             .map(|_| {
                 let take = bits.min(8);
-                bits -= take;
-                if take == 0 { 0 } else { 0xff_u8 << (8 - take) }
+                bits = bits.saturating_sub(take);
+                !u8::MAX.checked_shr(take).unwrap_or(0)
             })
             .collect();
         let network = self.address.iter().zip(&mask).map(|(a, m)| a & m).collect();
@@ -642,7 +642,7 @@ impl Expressions<'_> {
         };
         self.payload(NFT_PAYLOAD_NETWORK_HEADER, offset, length);
         let (mask, network) = prefix.masked();
-        if usize::from(prefix.length) < mask.len() * 8 {
+        if mask.iter().any(|byte| *byte != 0xff) {
             self.bitwise(length, &mask);
         }
         self.cmp(NFT_CMP_EQ, &network);

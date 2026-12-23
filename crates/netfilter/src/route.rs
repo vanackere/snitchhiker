@@ -97,7 +97,7 @@ impl Route {
         self.send.extend_from_slice(&0_u32.to_ne_bytes());
         self.send.extend_from_slice(header);
         for (kind, value) in attributes {
-            let length = 4 + value.len();
+            let length = value.len().saturating_add(4);
             self.send
                 .extend_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_ne_bytes());
             self.send.extend_from_slice(&kind.to_ne_bytes());
@@ -120,10 +120,7 @@ impl Route {
                 match message.kind {
                     NLMSG_DONE => done = true,
                     NLMSG_ERROR => {
-                        let code = crate::netlink::ack_error(message.body);
-                        if code != 0 {
-                            return Err(io::Error::from_raw_os_error(-code));
-                        }
+                        crate::netlink::acknowledged(message.body)?;
                         done = true;
                     }
                     kind => {

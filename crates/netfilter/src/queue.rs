@@ -10,8 +10,8 @@ use std::os::fd::AsFd as _;
 use netlink_sys::{Socket as RawSocket, SocketAddr, protocols::NETLINK_NETFILTER};
 
 use crate::netlink::{
-    AF_UNSPEC, ENOBUFS, NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NLM_F_ACK, NLMSG_ERROR, Writer, ack_error,
-    attributes, messages,
+    AF_UNSPEC, ENOBUFS, NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NLM_F_ACK, NLMSG_ERROR, Writer,
+    acknowledged, attributes, messages,
 };
 
 const NFQNL_MSG_PACKET: u16 = 0;
@@ -166,10 +166,7 @@ impl Queue {
             self.socket.recv(&mut self.receive, 0)?;
             for message in messages(&self.receive) {
                 if message.kind == NLMSG_ERROR && message.sequence == self.sequence {
-                    return match ack_error(message.body) {
-                        0 => Ok(()),
-                        code => Err(io::Error::from_raw_os_error(-code)),
-                    };
+                    return acknowledged(message.body);
                 }
             }
         }

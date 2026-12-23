@@ -39,7 +39,7 @@ pub const NFPROTO_INET: u8 = 1;
 /// Netlink attributes and messages are aligned to four bytes.
 #[must_use]
 pub const fn align4(length: usize) -> usize {
-    (length + 3) & !3
+    length.next_multiple_of(4)
 }
 
 /// Builds netlink messages into a buffer that is kept from one batch to the next.
@@ -92,33 +92,33 @@ impl Writer {
 
     /// Close a message: write its length.
     pub fn finish(&mut self, message: Open) {
-        let length = u32::try_from(self.buffer.len() - message.0).unwrap_or(u32::MAX);
-        if let Some(field) = self.buffer.get_mut(message.0..message.0 + 4) {
-            field.copy_from_slice(&length.to_ne_bytes());
+        let length = self.buffer.len().saturating_sub(message.0);
+        let length = u32::try_from(length).unwrap_or(u32::MAX);
+        let message = self.buffer.get_mut(message.0..).unwrap_or_default();
+        if let Some(field) = message.first_chunk_mut() {
+            *field = length.to_ne_bytes();
         }
     }
 
     /// An attribute with raw bytes as its value, padded to four bytes.
     pub fn attribute(&mut self, kind: u16, value: &[u8]) {
-        let length = 4 + value.len();
+        let length = value.len().saturating_add(4);
         self.buffer
             .extend_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_ne_bytes());
         self.buffer.extend_from_slice(&kind.to_ne_bytes());
         self.buffer.extend_from_slice(value);
-        self.buffer
-            .resize(self.buffer.len() + align4(length) - length, 0);
+        self.buffer.resize(align4(self.buffer.len()), 0);
     }
 
     /// A NUL-terminated string attribute.
     pub fn string(&mut self, kind: u16, value: &str) {
-        let length = 4 + value.len() + 1;
+        let length = value.len().saturating_add(5);
         self.buffer
             .extend_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_ne_bytes());
         self.buffer.extend_from_slice(&kind.to_ne_bytes());
         self.buffer.extend_from_slice(value.as_bytes());
         self.buffer.push(0);
-        self.buffer
-            .resize(self.buffer.len() + align4(length) - length, 0);
+        self.buffer.resize(align4(self.buffer.len()), 0);
     }
 
     /// A big-endian `u32` attribute (`nf_tables` numbers are in network order).
@@ -141,9 +141,11 @@ impl Writer {
     }
 
     pub fn end(&mut self, nested: Open) {
-        let length = u16::try_from(self.buffer.len() - nested.0).unwrap_or(u16::MAX);
-        if let Some(field) = self.buffer.get_mut(nested.0..nested.0 + 2) {
-            field.copy_from_slice(&length.to_ne_bytes());
+        let length = self.buffer.len().saturating_sub(nested.0);
+        let length = u16::try_from(length).unwrap_or(u16::MAX);
+        let nested = self.buffer.get_mut(nested.0..).unwrap_or_default();
+        if let Some(field) = nested.first_chunk_mut() {
+            *field = length.to_ne_bytes();
         }
     }
 }
@@ -203,6 +205,14 @@ pub fn ack_error(body: &[u8]) -> i32 {
         .map_or(-22, i32::from_ne_bytes)
 }
 
+/// The outcome an `NLMSG_ERROR` message reports: zero, an acknowledgement, or a negative errno.
+pub fn acknowledged(body: &[u8]) -> io::Result<()> {
+    match ack_error(body) {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code.wrapping_neg())),
+    }
+}
+
 /// A netfilter netlink socket with a receive buffer kept between calls.
 #[derive(Debug)]
 pub struct Socket {
@@ -233,9 +243,8 @@ impl Socket {
                 if message.kind != NLMSG_ERROR || !in_range(message.sequence, first, last) {
                     continue;
                 }
-                let code = ack_error(message.body);
-                if code != 0 && failure.is_none() {
-                    failure = Some(io::Error::from_raw_os_error(-code));
+                if failure.is_none() {
+                    failure = acknowledged(message.body).err();
                 }
                 if message.sequence == last {
                     return failure.map_or(Ok(()), Err);

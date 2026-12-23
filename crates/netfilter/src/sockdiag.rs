@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use netlink_sys::{Socket as RawSocket, SocketAddr, protocols::NETLINK_SOCK_DIAG};
 
-use crate::netlink::{NLM_F_ACK, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, ack_error, messages};
+use crate::netlink::{NLM_F_ACK, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, acknowledged, messages};
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
@@ -99,10 +99,10 @@ impl SockDiag {
                         }
                         match message.kind {
                             NLMSG_DONE => break 'receive,
-                            NLMSG_ERROR => match ack_error(message.body) {
-                                0 => break 'receive,
-                                code => return Err(io::Error::from_raw_os_error(-code)),
-                            },
+                            NLMSG_ERROR => {
+                                acknowledged(message.body)?;
+                                break 'receive;
+                            }
                             SOCK_DIAG_BY_FAMILY => {
                                 if let Some(socket) = decode(message.body, protocol) {
                                     found.push(socket);
@@ -141,10 +141,9 @@ impl SockDiag {
                 match message.kind {
                     SOCK_DIAG_BY_FAMILY => return Ok(decode(message.body, id.protocol)),
                     NLMSG_ERROR => {
-                        return match ack_error(message.body) {
-                            0 => Ok(None),
-                            code if -code == 2 => Ok(None),
-                            code => Err(io::Error::from_raw_os_error(-code)),
+                        return match acknowledged(message.body) {
+                            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                            _ => Ok(None),
                         };
                     }
                     _ => {}
@@ -163,10 +162,7 @@ impl SockDiag {
             self.socket.recv(&mut self.receive, 0)?;
             for message in messages(&self.receive) {
                 if message.kind == NLMSG_ERROR && message.sequence == self.sequence {
-                    return match ack_error(message.body) {
-                        0 => Ok(()),
-                        code => Err(io::Error::from_raw_os_error(-code)),
-                    };
+                    return acknowledged(message.body);
                 }
             }
         }
@@ -198,16 +194,16 @@ pub fn encode_dump(out: &mut Vec<u8>, family: u8, protocol: u8, states: u32, seq
 fn decode(body: &[u8], protocol: u8) -> Option<LiveSocket> {
     let family = *body.first()?;
     let state = *body.get(1)?;
-    let port = |at: usize| Some(u16::from_be_bytes(body.get(at..at + 2)?.try_into().ok()?));
+    let port = |at: usize| Some(u16::from_be_bytes(*body.get(at..)?.first_chunk()?));
     let address = |at: usize| -> Option<IpAddr> {
-        let bytes: [u8; 16] = body.get(at..at + 16)?.try_into().ok()?;
+        let bytes: [u8; 16] = *body.get(at..)?.first_chunk()?;
         Some(if family == AF_INET {
             IpAddr::from([bytes[0], bytes[1], bytes[2], bytes[3]])
         } else {
             IpAddr::from(bytes)
         })
     };
-    let word = |at: usize| Some(u32::from_ne_bytes(body.get(at..at + 4)?.try_into().ok()?));
+    let word = |at: usize| Some(u32::from_ne_bytes(*body.get(at..)?.first_chunk()?));
     let id = SocketId {
         protocol,
         local_port: port(4)?,

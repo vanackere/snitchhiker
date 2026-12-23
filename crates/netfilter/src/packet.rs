@@ -40,7 +40,7 @@ pub fn udp_payload<'a>(packet: &'a [u8], headers: &Headers) -> Option<&'a [u8]> 
     if headers.protocol != IPPROTO_UDP || headers.transport_offset == 0 {
         return None;
     }
-    packet.get(headers.transport_offset + 8..)
+    packet.get(headers.transport_offset..)?.get(8..)
 }
 
 /// The TCP payload of a packet whose headers are `headers` (as much of it as was copied), if it is TCP.
@@ -49,8 +49,9 @@ pub fn tcp_payload<'a>(packet: &'a [u8], headers: &Headers) -> Option<&'a [u8]> 
     if headers.protocol != IPPROTO_TCP || headers.transport_offset == 0 {
         return None;
     }
-    let data_offset = usize::from(packet.get(headers.transport_offset + 12)? >> 4) * 4;
-    packet.get(headers.transport_offset + data_offset..)
+    let segment = packet.get(headers.transport_offset..)?;
+    let data_offset = usize::from(segment.get(12)? >> 4).saturating_mul(4);
+    segment.get(data_offset..)
 }
 
 /// Whether a packet was copied whole: its IP length is what was copied.
@@ -106,6 +107,10 @@ fn parse_v4(packet: &[u8]) -> Option<Headers> {
     ))
 }
 
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "MAX_EXTENSIONS headers of at most 2048 bytes"
+)]
 fn parse_v6(packet: &[u8]) -> Option<Headers> {
     let source = Ipv6Addr::from(<[u8; 16]>::try_from(packet.get(8..24)?).ok()?);
     let destination = Ipv6Addr::from(<[u8; 16]>::try_from(packet.get(24..40)?).ok()?);
@@ -152,9 +157,9 @@ fn with_transport(
 ) -> Headers {
     let port = |at: usize| {
         transport
-            .get(at..at + 2)
-            .and_then(|b| b.try_into().ok())
-            .map_or(0, u16::from_be_bytes)
+            .get(at..)
+            .and_then(|b| b.first_chunk())
+            .map_or(0, |b| u16::from_be_bytes(*b))
     };
     let has_ports = matches!(
         protocol,
