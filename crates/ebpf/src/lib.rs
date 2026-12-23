@@ -7,6 +7,10 @@
 //! [`Resolutions`] are the names processes resolve through libc's `getaddrinfo()`, with the addresses it returned
 //! them (uprobes, `bpf/names.bpf.c`).
 
+// Some of what the programs report is read from the memory of any process: an overflow or a panic would be its to
+// cause.
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects, clippy::panic))]
+
 use std::net::IpAddr;
 
 use aya::maps::{HashMap, MapData, RingBuf};
@@ -129,12 +133,8 @@ impl FlowKey {
             &[0, 0],
             &address,
         ];
-        let mut offset = 0;
-        for field in fields {
-            if let Some(target) = key.get_mut(offset..offset + field.len()) {
-                target.copy_from_slice(field);
-            }
-            offset += field.len();
+        for (target, byte) in key.iter_mut().zip(fields.into_iter().flatten()) {
+            *target = *byte;
         }
         key
     }
@@ -164,15 +164,15 @@ impl FlowOwner {
     fn decode(bytes: &[u8; OWNER_LEN]) -> Self {
         let u64_at = |at: usize| {
             bytes
-                .get(at..at + 8)
-                .and_then(|b| b.try_into().ok())
-                .map_or(0, u64::from_ne_bytes)
+                .get(at..)
+                .and_then(|b| b.first_chunk())
+                .map_or(0, |b| u64::from_ne_bytes(*b))
         };
         let u32_at = |at: usize| {
             bytes
-                .get(at..at + 4)
-                .and_then(|b| b.try_into().ok())
-                .map_or(0, u32::from_ne_bytes)
+                .get(at..)
+                .and_then(|b| b.first_chunk())
+                .map_or(0, |b| u32::from_ne_bytes(*b))
         };
         let mut comm = [0_u8; 16];
         if let Some(source) = bytes.get(48..64) {
@@ -262,9 +262,9 @@ impl Attribution {
             .map(|(cookie, counts)| {
                 let half = |at: usize| {
                     counts
-                        .get(at..at + 8)
-                        .and_then(|b| b.try_into().ok())
-                        .map_or(0, u64::from_ne_bytes)
+                        .get(at..)
+                        .and_then(|b| b.first_chunk())
+                        .map_or(0, |b| u64::from_ne_bytes(*b))
                 };
                 (u64::from_ne_bytes(cookie), half(0), half(8))
             })
@@ -300,11 +300,15 @@ impl Resolved {
         let families = bytes.get(16..16 + ADDRESSES)?;
         let mut addresses = Vec::with_capacity(count.min(ADDRESSES));
         for index in 0..count.min(ADDRESSES) {
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "index is less than ADDRESSES"
+            )]
             let at = 24 + index * 16;
-            let raw = bytes.get(at..at + 16)?;
+            let raw: &[u8; 16] = bytes.get(at..)?.first_chunk()?;
             addresses.push(match *families.get(index)? {
                 AF_INET => IpAddr::from(<[u8; 4]>::try_from(raw.get(..4)?).ok()?),
-                AF_INET6 => IpAddr::from(<[u8; 16]>::try_from(raw).ok()?),
+                AF_INET6 => IpAddr::from(*raw),
                 _ => continue,
             });
         }
