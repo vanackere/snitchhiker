@@ -74,6 +74,16 @@ gh attestation verify snitchhikerd-x86_64-linux-gnu -R nikarh/snitchhiker
 gh attestation verify snitchhikerd-x86_64-linux-gnu -R nikarh/snitchhiker --predicate-type https://spdx.dev/Document/v2.3
 ```
 
+## Reproducing a build
+
+`scripts/build-reproducible.sh` builds the Linux binaries of a commit in the image of `build/Dockerfile`, which pins
+the base image by digest, the Ubuntu packages (clang and the eBPF programs' headers among them) by a date of Ubuntu's
+snapshot service, rustup by checksum, and Rust by `rust-toolchain.toml`. With `--verify` it builds them twice, at
+different paths, and compares. **Publish** builds the released binaries separately, with `cargo auditable`, so they
+differ.
+
+To update the packages, move `SNAPSHOT` in `build/Dockerfile` to a later date, and the base image's digest with it.
+
 ## One-time setup
 
 ### The `release` environment

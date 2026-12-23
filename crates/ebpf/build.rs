@@ -24,6 +24,8 @@ fn main() {
         let object = out.join(format!("{program}.bpf.o"));
         let status = Command::new(&clang)
             .args(["-target", "bpf", "-O2", "-g", "-Wall", "-Werror"])
+            // The debug information names where it was compiled: the same everywhere.
+            .arg("-ffile-compilation-dir=.")
             .arg(format!("-D__TARGET_ARCH_{arch}"))
             // The multiarch include directory, where Debian keeps <asm/types.h>.
             .arg(format!(
