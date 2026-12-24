@@ -532,21 +532,25 @@ impl Daemon {
                 let names = [daemon.table.name.as_str(), crate::system::TABLE];
                 loop {
                     match monitor.deleted_any(&names) {
-                        Ok(true) => {
-                            // Nothing else would have them looked for again.
-                            let mut failed = Vec::new();
-                            let mut wait = Duration::from_secs(1);
-                            while let Err(error) = daemon.check_tables(&mut failed) {
-                                warn!(%error, ?wait, "checking the nftables tables; trying again");
-                                thread::sleep(wait);
-                                wait = (wait * 2).min(Duration::from_secs(60));
-                            }
-                        }
-                        Ok(false) => {}
+                        Ok(true) => {}
+                        Ok(false) => continue,
                         Err(error) => {
-                            warn!(%error, "following the nftables changes; removed tables are no longer put back");
-                            return;
+                            warn!(%error, "following the nftables changes; trying again");
+                            monitor = loop {
+                                thread::sleep(Duration::from_secs(1));
+                                if let Ok(monitor) = Monitor::open() {
+                                    break monitor;
+                                }
+                            };
                         }
+                    }
+                    // Nothing else would have them looked for again.
+                    let mut failed = Vec::new();
+                    let mut wait = Duration::from_secs(1);
+                    while let Err(error) = daemon.check_tables(&mut failed) {
+                        warn!(%error, ?wait, "checking the nftables tables; trying again");
+                        thread::sleep(wait);
+                        wait = (wait * 2).min(Duration::from_secs(60));
                     }
                 }
             })?;
