@@ -171,6 +171,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::an_until_restart_rule_ends_with_the_daemon,
     ),
     (
+        "daemon/stopping-is-no-tampering",
+        daemon::stopping_is_no_tampering,
+    ),
+    (
         "daemon/alerts-reach-the-webhook-signed",
         daemon::alerts_reach_the_webhook_signed,
     ),

@@ -154,6 +154,8 @@ pub struct Daemon {
     pub shared: Arc<Shared>,
     store: Arc<crate::locked::Locked>,
     table: Table,
+    /// Whether the tables are to be there: false once they are taken out for good. Held while they change.
+    tables: Mutex<bool>,
     /// A change of the system firewall waiting to be confirmed.
     trial: Mutex<Trial>,
     /// Paired devices over the network.
@@ -273,11 +275,14 @@ impl Daemon {
             shared,
             store,
             table,
+            tables: Mutex::new(true),
             trial: Mutex::new(Trial::default()),
             remote: crate::remote::Remote::default(),
             approvals: crate::approvals::Approvals::default(),
         });
-        daemon.spawn_watches(agents)?;
+        // On a failure the table watch may run already: it mustn't put back what `installed` takes out.
+        let watches = daemon.spawn_watches(agents);
+        watches.inspect_err(|_| daemon.leave_tables())?;
         installed.0 = false;
         Ok(daemon)
     }
@@ -482,18 +487,38 @@ impl Daemon {
         Ok(())
     }
 
+    /// Puts back the tables that should be there and aren't, with an alert.
     fn check_tables(&self) {
+        let kept = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*kept {
+            return;
+        }
         if table_missing(&self.table.name) {
             let put_back = install(&self.table);
             self.raise_table_removed("the daemon's", &put_back);
         }
         let firewall = self.store().system_firewall();
-        if firewall.as_ref().is_ok_and(|f| f.enabled) && table_missing(crate::system::TABLE) {
-            let put_back = self
-                .apply_system()
-                .map_err(|e| std::io::Error::other(e.to_string()));
+        if let Ok(firewall) = firewall
+            && firewall.enabled
+            && table_missing(crate::system::TABLE)
+        {
+            let put_back = crate::system::apply(&firewall, &self.shared.config);
             self.raise_table_removed("the system firewall's", &put_back);
         }
+    }
+
+    /// From here on nothing puts the tables in place: they are about to be taken out for good.
+    fn leave_tables(&self) {
+        *self.tables.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    /// Makes the kernel's system table what `firewall` says, unless the tables were taken out for good.
+    fn apply_firewall(&self, firewall: &snitchhiker_core::system::Firewall) -> std::io::Result<()> {
+        let kept = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*kept {
+            return Err(std::io::Error::other("the daemon is stopping"));
+        }
+        crate::system::apply(firewall, &self.shared.config)
     }
 
     fn raise_table_removed(&self, which: &str, put_back: &std::io::Result<()>) {
@@ -893,7 +918,7 @@ impl Daemon {
     /// Makes the kernel's system table what the store says.
     pub fn apply_system(&self) -> Result<(), Error> {
         let firewall = self.store().system_firewall()?;
-        crate::system::apply(&firewall, &self.shared.config)?;
+        self.apply_firewall(&firewall)?;
         Ok(())
     }
 
@@ -907,7 +932,7 @@ impl Daemon {
     ) -> Result<u64, Error> {
         let before = self.store().system_firewall()?;
         // The kernel first: a table it refuses is never recorded.
-        crate::system::apply(firewall, &self.shared.config)?;
+        self.apply_firewall(firewall)?;
         let what = crate::system::describe(&before, firewall);
         let recorded = {
             let mut store = self.store();
@@ -916,7 +941,7 @@ impl Daemon {
             })
         };
         if let Err(error) = recorded {
-            let _ = crate::system::apply(&before, &self.shared.config);
+            let _ = self.apply_firewall(&before);
             return Err(error.into());
         }
         let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1043,6 +1068,7 @@ impl Daemon {
         thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_file(config_marker(&self.shared.config));
         if self.shared.config.fail == Fail::Open || !clean {
+            self.leave_tables();
             remove_tables(&self.table.name);
         } else {
             info!("fail = closed: the tables stay until the daemon is back");

@@ -608,6 +608,28 @@ pub fn an_until_restart_rule_ends_with_the_daemon() -> Result<(), String> {
     check(!after, "the rule still held after the restart", &left)
 }
 
+/// The daemon taking its own tables out when it stops isn't taken for someone else's doing.
+pub fn stopping_is_no_tampering() -> Result<(), String> {
+    let settings = "mode = \"enforce\"\nno_match = \"deny\"\nfail = \"open\"\n";
+    let mut daemon = Running::start("stop-alert", settings)?;
+    for _ in 0..8 {
+        daemon.restart(settings)?;
+    }
+    let alerts = daemon.cli(&["alerts"])?;
+    daemon.stop()?;
+    let tables = run("nft", &["list", "tables"])?;
+    check(
+        !alerts.contains("table_removed"),
+        "stopping raised an alert about the daemon's own table",
+        &alerts,
+    )?;
+    check(
+        !tables.contains("snitchhiker"),
+        "the table was put back while the daemon stopped",
+        &tables,
+    )
+}
+
 /// The packaged service: systemd reports it active only once the table is in place, and it stops cleanly.
 pub fn service_starts_ready_and_stops() -> Result<(), String> {
     let _ = std::fs::remove_file(PIDFILE);
