@@ -475,7 +475,16 @@ impl Daemon {
                 let names = [daemon.table.name.as_str(), crate::system::TABLE];
                 loop {
                     match monitor.deleted_any(&names) {
-                        Ok(true) => daemon.check_tables(),
+                        Ok(true) => {
+                            // Nothing else would have them looked for again.
+                            let mut failed = Vec::new();
+                            let mut wait = Duration::from_secs(1);
+                            while let Err(error) = daemon.check_tables(&mut failed) {
+                                warn!(%error, ?wait, "checking the nftables tables; trying again");
+                                thread::sleep(wait);
+                                wait = (wait * 2).min(Duration::from_secs(60));
+                            }
+                        }
                         Ok(false) => {}
                         Err(error) => {
                             warn!(%error, "following the nftables changes; removed tables are no longer put back");
@@ -487,24 +496,33 @@ impl Daemon {
         Ok(())
     }
 
-    /// Puts back the tables that should be there and aren't, with an alert.
-    fn check_tables(&self) {
+    /// Puts back the tables that should be there and aren't, with an alert. Fails if it couldn't tell, or put one back:
+    /// `failed` keeps those an alert already said so of, for the next try.
+    fn check_tables(&self, failed: &mut Vec<&'static str>) -> Result<(), Error> {
         let kept = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
         if !*kept {
-            return;
+            return Ok(());
         }
-        if table_missing(&self.table.name) {
-            let put_back = install(&self.table);
-            self.raise_table_removed("the daemon's", &put_back);
+        let mut told = |which, put_back: &std::io::Result<()>| {
+            if put_back.is_ok() || !failed.contains(&which) {
+                self.raise_table_removed(which, put_back);
+            }
+            if put_back.is_err() {
+                failed.push(which);
+            }
+        };
+        let mut result = Ok(());
+        if table_missing(&self.table.name)? {
+            result = install(&self.table);
+            told("the daemon's", &result);
         }
-        let firewall = self.store().system_firewall();
-        if let Ok(firewall) = firewall
-            && firewall.enabled
-            && table_missing(crate::system::TABLE)
-        {
+        let firewall = self.store().system_firewall()?;
+        if firewall.enabled && table_missing(crate::system::TABLE)? {
             let put_back = crate::system::apply(&firewall, &self.shared.config);
-            self.raise_table_removed("the system firewall's", &put_back);
+            told("the system firewall's", &put_back);
+            result = result.and(put_back);
         }
+        Ok(result?)
     }
 
     /// From here on nothing puts the tables in place: they are about to be taken out for good.
@@ -1242,13 +1260,14 @@ fn install(table: &Table) -> std::io::Result<()> {
 }
 
 /// Whether there is no table `name` in this thread's network namespace.
-#[must_use]
-pub fn table_missing(name: &str) -> bool {
+pub fn table_missing(name: &str) -> std::io::Result<bool> {
     let mut writer = Writer::new();
     let sequence = encode_get_table(&mut writer, name, 1);
-    Socket::open()
-        .and_then(|mut socket| socket.transact(&writer, sequence, sequence))
-        .is_err_and(|e| e.raw_os_error() == Some(nix::libc::ENOENT))
+    match Socket::open()?.transact(&writer, sequence, sequence) {
+        Ok(()) => Ok(false),
+        Err(error) if error.raw_os_error() == Some(nix::libc::ENOENT) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// Takes the daemon's tables out (its own, `name`, and the system firewall's), saying what it couldn't. Removing a

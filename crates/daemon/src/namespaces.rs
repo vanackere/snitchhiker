@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use snitchhiker_netfilter::netlink::Writer;
 use snitchhiker_netfilter::nftables::{Monitor, Table, encode_install};
@@ -317,14 +318,21 @@ fn serve(
     let mut verdicts: Vec<(u32, Verdict)> = Vec::with_capacity(64);
     // The deletions still to be announced that are the daemon's own: each install starts with one.
     let mut own: usize = 1;
+    // When to try again to put the table back, after a failure.
+    let mut again: Option<Instant> = None;
     loop {
         let (packets, tampered, ended) = {
+            let wait = again.map_or(PollTimeout::NONE, |at| {
+                let left = at.saturating_duration_since(Instant::now()).as_millis();
+                // A millisecond more: never woken just before it.
+                PollTimeout::from(u16::try_from(left + 1).unwrap_or(u16::MAX))
+            });
             let mut fds = [
                 PollFd::new(queue.as_fd(), PollFlags::POLLIN),
                 PollFd::new(monitor.as_fd(), PollFlags::POLLIN),
                 PollFd::new(ended.as_fd(), PollFlags::POLLIN),
             ];
-            poll(&mut fds, PollTimeout::NONE).map_err(std::io::Error::from)?;
+            poll(&mut fds, wait).map_err(std::io::Error::from)?;
             let ready = |fd: &PollFd<'_>| fd.revents().is_some_and(|r| !r.is_empty());
             (ready(&fds[0]), ready(&fds[1]), ready(&fds[2]))
         };
@@ -333,7 +341,9 @@ fn serve(
         }
         // Counted rather than the table looked for: one of the same name could have replaced it.
         let removed = if !tampered {
-            None
+            again
+                .is_some_and(|at| Instant::now() >= at)
+                .then_some(false)
         } else if let Some(deletions) = monitor.deletions(&[&table.name])? {
             let others = deletions > own;
             own = own.saturating_sub(deletions);
@@ -341,13 +351,22 @@ fn serve(
         } else {
             // One of the announcements lost may have been a deletion: the table is installed again whatever is there.
             own = 0;
-            Some(crate::runtime::table_missing(&table.name))
+            Some(
+                crate::runtime::table_missing(&table.name).unwrap_or_else(|error| {
+                    warn!(%error, netns, "looking for the table in a network namespace");
+                    false
+                }),
+            )
         };
         if let Some(missing) = removed {
             let put_back = install(table);
             if put_back.is_ok() {
                 own = own.saturating_add(1);
             }
+            let first = again.is_none();
+            again = put_back
+                .is_err()
+                .then(|| Instant::now() + Duration::from_secs(1));
             if missing {
                 daemon.raise(&crate::alerts::NewAlert {
                     kind: "table_removed",
@@ -362,7 +381,9 @@ fn serve(
                     },
                     rule: None,
                 });
-            } else if let Err(error) = &put_back {
+            } else if let Err(error) = &put_back
+                && first
+            {
                 warn!(%error, netns, "installing the table again in a network namespace");
             }
         }
