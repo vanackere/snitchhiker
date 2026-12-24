@@ -550,6 +550,26 @@ pub fn a_named_namespaces_traffic_is_decided_inside_it() -> Result<(), String> {
     )
 }
 
+/// A name given to the host's own network namespace (`ip netns attach`) is no namespace to decide inside: the host's
+/// table stays as it is.
+pub fn a_name_for_the_hosts_namespace_leaves_its_table() -> Result<(), String> {
+    let daemon = Running::start("netns-host", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    let table = || run("nft", &["-s", "list", "table", "inet", "snitchhiker"]);
+    let before = table()?;
+    let _ = run("ip", &["netns", "del", "e2e-host"]);
+    run("ip", &["netns", "attach", "e2e-host", "1"])?;
+    thread::sleep(Duration::from_secs(1));
+    let after = table();
+    run("ip", &["netns", "del", "e2e-host"])?;
+    drop(daemon);
+    let after = after?;
+    check(
+        before == after,
+        "the host's table was replaced",
+        &format!("before:\n{before}\nafter:\n{after}"),
+    )
+}
+
 /// What stands in for a VM: a process holding a tap on a bridge, sending a TCP SYN through it as a guest would, and
 /// started with QEMU's command line (its name and UUID), as libvirt starts QEMU.
 const TAP_VM: &str = r#"

@@ -384,6 +384,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_named_namespaces_traffic_is_decided_inside_it,
     ),
     (
+        "containers/a-name-for-the-hosts-namespace-leaves-its-table",
+        containers::a_name_for_the_hosts_namespace_leaves_its_table,
+    ),
+    (
         "containers/a-vm-on-a-bridge-is-decided-by-its-name",
         containers::a_vm_on_a_bridge_is_decided_by_its_name,
     ),

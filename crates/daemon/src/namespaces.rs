@@ -200,9 +200,10 @@ impl Namespaces {
     }
 }
 
-/// The named namespaces mounted under [`NAMED`]: their names, paths and inodes.
+/// The named namespaces mounted under [`NAMED`]: their names, paths and inodes. A name for the daemon's own namespace
+/// is left out: it is decided already.
 fn named_namespaces() -> Vec<(String, PathBuf, u64)> {
-    let Ok(nsfs) = std::fs::metadata("/proc/self/ns/net").map(|m| m.dev()) else {
+    let Ok(own) = std::fs::metadata("/proc/self/ns/net") else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(NAMED) else {
@@ -213,7 +214,7 @@ fn named_namespaces() -> Vec<(String, PathBuf, u64)> {
         .filter_map(|entry| {
             let meta = std::fs::metadata(entry.path()).ok()?;
             // Before its mount (or after), the file is an ordinary empty one.
-            (meta.dev() == nsfs).then(|| {
+            (meta.dev() == own.dev() && meta.ino() != own.ino()).then(|| {
                 (
                     entry.file_name().to_string_lossy().into_owned(),
                     entry.path(),
@@ -273,6 +274,14 @@ fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> 
         }
         Source::Named { path, ended } => (std::fs::File::open(path)?, ended),
     };
+    // The process or the mount may be another's by now. In the daemon's own namespace, the table installed below would
+    // replace the daemon's.
+    let opened = namespace.metadata()?.ino();
+    if opened != inode || opened == u64::from(shared.netns) {
+        return Err(std::io::Error::other(
+            "another network namespace took its place",
+        ));
+    }
     // This thread only: the daemon's others stay where they are.
     rustix::thread::move_into_link_name_space(
         namespace.as_fd(),
@@ -282,8 +291,9 @@ fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> 
     let netns = u32::try_from(inode).unwrap_or(0);
     let table = table(shared);
     let mut monitor = Monitor::open()?;
-    install(&table)?;
+    // The queue before the table: one another program holds leaves nothing in place.
     let mut queue = Queue::bind(table.queue)?;
+    install(&table)?;
     let writer = shared.broker.add_writer(queue.verdict_writer()?);
     shared.namespaces.ready(inode);
     info!(inode, name = ?shared.namespaces.named(inode).map(|n| n.0), "deciding inside a network namespace");
