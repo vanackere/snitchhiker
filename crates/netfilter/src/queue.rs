@@ -113,7 +113,9 @@ impl Queue {
         let mut socket = RawSocket::new(NETLINK_NETFILTER)?;
         socket.bind_auto()?;
         socket.connect(&SocketAddr::new(0, 0))?;
-        if socket.set_rx_buf_sz(RECEIVE_BUFFER).is_err() {
+        if rustix::net::sockopt::set_socket_recv_buffer_size_force(&socket, RECEIVE_BUFFER).is_err()
+            && socket.set_rx_buf_sz(RECEIVE_BUFFER).is_err()
+        {
             // Best effort: bursts beyond the default buffer are dropped by the kernel, as with a full queue.
         }
         let mut queue = Self {

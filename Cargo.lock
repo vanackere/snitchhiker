@@ -8294,6 +8294,7 @@ name = "snitchhiker-netfilter"
 version = "0.1.0"
 dependencies = [
  "netlink-sys",
+ "rustix",
 ]
 
 [[package]]
