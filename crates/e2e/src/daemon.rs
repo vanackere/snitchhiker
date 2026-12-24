@@ -630,6 +630,41 @@ pub fn stopping_is_no_tampering() -> Result<(), String> {
     )
 }
 
+/// Another firewall's service flushing the ruleset while the daemon starts, as both do at boot: its table is put back.
+pub fn a_table_removed_during_the_start_is_put_back() -> Result<(), String> {
+    let settings = "mode = \"enforce\"\nno_match = \"deny\"\n";
+    let list = || run("nft", &["list", "table", "inet", "snitchhiker"]);
+    let mut daemon = Running::start("start-flush", settings)?;
+    for round in 0..4 {
+        daemon.stop()?;
+        let flushed = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if run("nft", &["delete", "table", "inet", "snitchhiker"]).is_ok() {
+                    return true;
+                }
+            }
+            false
+        });
+        daemon.restart(settings)?;
+        let flushed = flushed.join().unwrap_or(false);
+        thread::sleep(Duration::from_millis(500));
+        let table = list();
+        check(
+            flushed && table.is_ok(),
+            "the table removed during the start wasn't put back",
+            &format!("round {round}, removed {flushed}: {table:?}"),
+        )?;
+    }
+    let alerts = daemon.cli(&["alerts"])?;
+    daemon.stop()?;
+    check(
+        alerts.matches("table_removed").count() == 4,
+        "a table removed during the start didn't raise an alert",
+        &alerts,
+    )
+}
+
 /// The packaged service: systemd reports it active only once the table is in place, and it stops cleanly.
 pub fn service_starts_ready_and_stops() -> Result<(), String> {
     let _ = std::fs::remove_file(PIDFILE);

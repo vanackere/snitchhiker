@@ -17,7 +17,9 @@ use snitchhiker_core::engine::{Facts, RuleSet};
 use snitchhiker_core::rule::{Action, Condition, ContextKind, ProcessRef};
 use snitchhiker_ebpf::{Attribution, FlowKey};
 use snitchhiker_netfilter::netlink::{Socket, Writer};
-use snitchhiker_netfilter::nftables::{Table, encode_get_table, encode_install, encode_remove};
+use snitchhiker_netfilter::nftables::{
+    Monitor, Table, encode_get_table, encode_install, encode_remove,
+};
 use snitchhiker_netfilter::packet;
 use snitchhiker_netfilter::queue::{AWAITING_NAME, Packet, Queue, Verdict};
 use snitchhiker_netfilter::sockdiag::{SockDiag, SocketId};
@@ -193,6 +195,8 @@ impl Daemon {
         // Agents whose proposals wait, to expire them if the agent ends.
         agents.extend(waiting_agents(&store)?);
         let table = table_of(&config);
+        // Before the tables: one removed as soon as it is there is noticed.
+        let monitor = Monitor::open()?;
         install(&table)?;
         info!(queues = config.queues, mode = ?config.mode, "table installed");
         // From here on a failed start takes the tables back out: a daemon that isn't running is never in the way.
@@ -281,16 +285,20 @@ impl Daemon {
             approvals: crate::approvals::Approvals::default(),
         });
         // On a failure the table watch may run already: it mustn't put back what `installed` takes out.
-        let watches = daemon.spawn_watches(agents);
+        let watches = daemon.spawn_watches(agents, monitor);
         watches.inspect_err(|_| daemon.leave_tables())?;
         installed.0 = false;
         Ok(daemon)
     }
 
     /// The threads that wait for something: prompts timing out, the tables, agents ending, prompts to escalate.
-    fn spawn_watches(self: &Arc<Self>, agents: HashSet<ProcessRef>) -> std::io::Result<()> {
+    fn spawn_watches(
+        self: &Arc<Self>,
+        agents: HashSet<ProcessRef>,
+        monitor: Monitor,
+    ) -> std::io::Result<()> {
         self.spawn_prompt_timeouts()?;
-        self.spawn_table_watch()?;
+        self.spawn_table_watch(monitor)?;
         self.spawn_agent_watch()?;
         self.spawn_blocklist_refresh()?;
         self.shared.packages.watch()?;
@@ -466,8 +474,7 @@ impl Daemon {
     /// Whenever the kernel announces that the daemon's table or the system firewall's was deleted, checks they are
     /// still there: one removed by someone else is put back, with an alert. (The daemon's own reinstalls delete and
     /// create its table in one transaction: by the time their announcement is read, it is there.)
-    fn spawn_table_watch(self: &Arc<Self>) -> std::io::Result<()> {
-        let mut monitor = snitchhiker_netfilter::nftables::Monitor::open()?;
+    fn spawn_table_watch(self: &Arc<Self>, mut monitor: Monitor) -> std::io::Result<()> {
         let daemon = Arc::clone(self);
         thread::Builder::new()
             .name("table-watch".to_owned())

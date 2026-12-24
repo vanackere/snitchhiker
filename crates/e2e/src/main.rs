@@ -175,6 +175,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::stopping_is_no_tampering,
     ),
     (
+        "daemon/a-table-removed-during-the-start-is-put-back",
+        daemon::a_table_removed_during_the_start_is_put_back,
+    ),
+    (
         "daemon/alerts-reach-the-webhook-signed",
         daemon::alerts_reach_the_webhook_signed,
     ),
