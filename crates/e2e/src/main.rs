@@ -396,6 +396,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_name_for_the_hosts_namespace_leaves_its_table,
     ),
     (
+        "containers/a-namespace-that-loses-one-of-two-names-stays-decided",
+        containers::a_namespace_that_loses_one_of_two_names_stays_decided,
+    ),
+    (
         "containers/the-packaged-service-sees-the-first-named-namespace",
         containers::the_packaged_service_sees_the_first_named_namespace,
     ),

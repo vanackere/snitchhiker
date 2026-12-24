@@ -570,6 +570,64 @@ pub fn a_name_for_the_hosts_namespace_leaves_its_table() -> Result<(), String> {
     )
 }
 
+/// A namespace mounted under two names, one of which goes: the daemon goes on deciding inside it. One deleted and made
+/// again under its name at once is another namespace, decided inside too.
+pub fn a_namespace_that_loses_one_of_two_names_stays_decided() -> Result<(), String> {
+    let mut daemon = Running::start("netns-names", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    // The queues bound in a namespace: without the daemon's, its table lets everything pass.
+    let queues = |name: &str| {
+        run(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                name,
+                "cat",
+                "/proc/net/netfilter/nfnetlink_queue",
+            ],
+        )
+    };
+    let sh = |script: &str| run("sh", &["-ec", script]);
+    let _ = sh("ip netns del e2e-a; ip netns del e2e-b");
+    sh(
+        "ip netns add e2e-a; touch /run/netns/e2e-b; mount --bind /run/netns/e2e-a /run/netns/e2e-b",
+    )?;
+    thread::sleep(Duration::from_secs(1));
+    let mut kept = Vec::new();
+    // Whichever name the daemon took.
+    for (gone, left) in [("e2e-a", "e2e-b"), ("e2e-b", "e2e-a")] {
+        sh(&format!("ip netns del {gone}"))?;
+        thread::sleep(Duration::from_secs(1));
+        kept.push(queues(left)?);
+        sh(&format!(
+            "touch /run/netns/{gone}; mount --bind /run/netns/{left} /run/netns/{gone}"
+        ))?;
+        thread::sleep(Duration::from_millis(500));
+    }
+    sh("ip netns del e2e-a; ip netns del e2e-b; ip netns add e2e-a")?;
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(200));
+        sh("ip netns del e2e-a; ip netns add e2e-a")?;
+    }
+    thread::sleep(Duration::from_secs(1));
+    let again = queues("e2e-a");
+    // One thread for each namespace decided inside.
+    let threads = sh("cat /proc/$(pidof snitchhikerd)/task/*/comm | grep '^netns-[0-9]'")?;
+    sh("ip netns del e2e-a")?;
+    daemon.stop()?;
+    let again = again?;
+    check(
+        kept.iter().all(|queues| !queues.is_empty()),
+        "the namespace was let go with the first of its names",
+        &format!("{kept:?}"),
+    )?;
+    check(
+        !again.is_empty() && threads.lines().count() == 1,
+        "a namespace made again under the same name isn't decided inside, or the first wasn't let go",
+        &format!("queues: {again}\nthreads:\n{threads}"),
+    )
+}
+
 /// The packaged service, which has mounts of its own, started before anything was mounted under `/run/netns`: the
 /// first `ip netns add` mounts that directory too, and the namespace is decided inside all the same.
 pub fn the_packaged_service_sees_the_first_named_namespace() -> Result<(), String> {

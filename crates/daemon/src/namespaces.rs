@@ -134,10 +134,17 @@ impl Namespaces {
                         let for_thread = Arc::clone(&daemon);
                         let spawned = thread::Builder::new().name(format!("netns-{inode}")).spawn(
                             move || {
-                                if let Err(error) = run(&for_thread, source, inode) {
-                                    warn!(%error, inode, "deciding inside a namespace");
+                                let ended = run(&for_thread, source, inode);
+                                let namespaces = &for_thread.shared.namespaces;
+                                namespaces.forget(inode);
+                                match ended {
+                                    // It may have got a name since, passed over as it was still managed.
+                                    Ok(true) => namespaces.sync_named(),
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        warn!(%error, inode, "deciding inside a namespace");
+                                    }
                                 }
-                                for_thread.shared.namespaces.forget(inode);
                             },
                         );
                         if let Err(error) = spawned {
@@ -166,12 +173,19 @@ impl Namespaces {
     fn sync_named(&self) {
         let mounted = named_namespaces();
         let mut managed = self.lock();
-        // Unmounted: dropping the pipe's end ends the namespace's thread, which forgets it.
-        for entry in managed.values_mut() {
-            if let Some((name, _, _)) = &entry.named
-                && !mounted.iter().any(|(n, _, _)| n == &**name)
-            {
+        // Unmounted: dropping the pipe's end ends the namespace's thread, which forgets it. By inode: a name may have
+        // gone to another namespace since, and a namespace have another name left.
+        for (inode, entry) in managed.iter_mut() {
+            let Some((name, key, _)) = &mut entry.named else {
+                continue;
+            };
+            let mut names = mounted.iter().filter(|(_, _, i)| i == inode).peekable();
+            let Some((other, _, _)) = names.peek() else {
                 entry.named = None;
+                continue;
+            };
+            if !names.any(|(n, _, _)| **n == **name) {
+                (*name, *key) = (Arc::from(other.as_str()), key_of(other));
             }
         }
         let mut new = Vec::new();
@@ -182,17 +196,11 @@ impl Namespaces {
             let Ok((ended, end)) = rustix::pipe::pipe() else {
                 continue;
             };
-            let key = snitchhiker_core::context::Container {
-                runtime: "netns".to_owned(),
-                name: name.clone(),
-                ..Default::default()
-            }
-            .key();
             managed.insert(
                 inode,
                 Entry {
                     ready: false,
-                    named: Some((Arc::from(name.as_str()), Arc::from(key), end)),
+                    named: Some((Arc::from(name.as_str()), key_of(&name), end)),
                 },
             );
             new.push((Source::Named { path, ended }, inode));
@@ -202,6 +210,16 @@ impl Namespaces {
             self.send(source, inode);
         }
     }
+}
+
+/// The key the history rows of the namespace `name`'s connections carry.
+fn key_of(name: &str) -> Arc<str> {
+    let container = snitchhiker_core::context::Container {
+        runtime: "netns".to_owned(),
+        name: name.to_owned(),
+        ..Default::default()
+    };
+    Arc::from(container.key())
 }
 
 /// The named namespaces mounted under [`NAMED`]: their names, paths and inodes. A name for the daemon's own namespace
@@ -264,8 +282,8 @@ fn install(table: &Table) -> std::io::Result<()> {
     socket.transact(&writer, batch.first, batch.last)
 }
 
-/// The namespace's thread: in the namespace from its first line, until it ends.
-fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> {
+/// The namespace's thread: in the namespace from its first line, until it ends (true) or its queue is lost.
+fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<bool> {
     let shared = &daemon.shared;
     let (namespace, ended): (std::fs::File, OwnedFd) = match source {
         Source::Process(pid) => {
@@ -309,12 +327,13 @@ fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> 
         &ended,
         (writer, netns),
     );
+    let ended = served.is_ok();
     if let Err(error) = served {
         crate::runtime::queue_lost(table.queue, Some(inode), &error.into());
     }
     shared.broker.remove_writer(writer);
     debug!(inode, "a network namespace is let go");
-    Ok(())
+    Ok(ended)
 }
 
 fn serve(
