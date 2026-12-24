@@ -93,7 +93,7 @@ An answer is an action (`allow`, `deny`, `reject`), a duration and the rule to m
 | Duration | The rule |
 | --- | --- |
 | once | none: only the connections waiting now are decided |
-| until restart | lasts until the daemon restarts; never written to disk |
+| until restart | lasts until the daemon restarts, which deletes it |
 | hour, 12 hours | expires then |
 | forever | stays (the default on the command line) |
 

@@ -158,7 +158,7 @@ When no rule matches, the [`no_match` policy](/reference/configuration/#no_match
 
 As in OpenSnitch, a rule is permanent or temporary. A temporary rule lasts until the daemon restarts, or until a time: answering a prompt for an hour or 12 hours makes one, and so does choosing when it expires in the rule editor (*Expires*: never, until restart, 1 hour, 12 hours, or keeping the time it has) or for many rules at once (*Expires…*).
 
-In the desktop app, the Rules page lists **Temporary** and **Permanent** rules apart, beside *All rules* and the folders, and a temporary rule carries a tag beside its name saying when it ends (*until 18:17*, *until restart*). An expired rule stops matching at once and is marked *expired*; it stays listed until it is deleted or given another expiry, and [*Check rules*](#checking-the-rules) lists it too. Until-restart rules are never written to disk.
+In the desktop app, the Rules page lists **Temporary** and **Permanent** rules apart, beside *All rules* and the folders, and a temporary rule carries a tag beside its name saying when it ends (*until 18:17*, *until restart*). An expired rule stops matching at once and is marked *expired*; it stays listed until it is deleted or given another expiry, and [*Check rules*](#checking-the-rules) lists it too. Until-restart rules are deleted when the daemon starts again.
 
 ## The System folder
 
