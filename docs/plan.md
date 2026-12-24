@@ -2126,7 +2126,7 @@ the security model, and the GUI framework are proven before the bulk of feature 
   - [x] Query input (checked as typed, the error shown), highlighting and completion, tree drag-and-drop, time-range
         picker (the Explorer's). [x] Sparklines (M8, with the statistics).
 - [x] **Views**
-  - [x] Prompts window + notifications with actions, tray icon with count.
+  - [x] Prompts window + notifications with actions, tray icon with count and menu; both outlive the main window.
   - [x] Events (infinite scroll, query filter, explain), Explorer (pivot + drill-down), Connections (live, kill),
         Live.
   - [x] Rules: tree, search, edit dialog with matcher builder and history check, bulk ops, enable/disable subtree,

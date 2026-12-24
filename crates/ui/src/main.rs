@@ -3,11 +3,15 @@
 
 mod app;
 mod backend;
+mod background;
 mod columns;
 mod csv;
 mod env;
 mod history;
+mod instance;
+mod menu;
 mod model;
+mod node;
 mod nodes;
 mod notify;
 mod prefs;
@@ -22,8 +26,9 @@ mod views;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use gpui::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use gpui_component::Root;
+use gpui::QuitMode;
+
+use background::Background;
 
 fn main() -> ExitCode {
     // Before anything else: nothing of the session's environment but the display, the bus and the locale.
@@ -48,29 +53,29 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let local = backend::Target::Local(PathBuf::from(snitchhiker_client::CLIENT_SOCKET));
+    // Started again: the app running shows its window.
+    let Some(instance) = instance::claim() else {
+        return ExitCode::SUCCESS;
+    };
     // The components' icons.
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
+        // Without its window the app stays, on the tray (see `background`).
+        .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_component::init(cx);
             views::rules::bind_keys(cx);
             views::ask::bind_keys(cx);
             theme::install(cx);
-            let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Snitchhiker".into()),
-                    ..TitlebarOptions::default()
-                }),
-                // The desktop entry's name (snitchhiker.desktop): the window manager groups the window under its icon.
-                app_id: Some("snitchhiker".to_owned()),
-                ..WindowOptions::default()
-            };
-            let _ = cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| shell::Shell::new(local, window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
-            });
+            let background = Background::start(local, instance.shows.clone(), cx);
+            if !Background::open(&background, None, cx) {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"snitchhiker-ui: the window couldn't be opened\n",
+                );
+                // Quitting is lost before the event loop runs, and the service starts again what failed.
+                std::process::exit(1);
+            }
         });
     ExitCode::SUCCESS
 }

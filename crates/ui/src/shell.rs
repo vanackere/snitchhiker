@@ -1,6 +1,5 @@
-//! The window: the nodes (this machine's, and the remote ones paired with this device) beside the one shown. Each
-//! node has its own app (connection, model and pages), all live at once, so prompts and alerts of every node arrive;
-//! the tray counts all of them.
+//! The window: the nodes (this machine's, and the remote ones paired with this device) beside the one shown, each with
+//! its own pages. The nodes themselves are the [`Background`]'s: they stay connected when the window closes.
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -11,20 +10,10 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
-use std::collections::HashSet;
-
-use crate::app::{Activate, App, OpenPrompts};
-use crate::backend::Target;
-use crate::nodes::{Nodes, RemoteNode};
-use crate::tray::Tray;
-use crate::views::prompt_window::Key;
-
-struct Node {
-    name: SharedString,
-    app: Entity<App>,
-    /// None: this machine's.
-    remote: Option<RemoteNode>,
-}
+use crate::app::{App, OpenPrompts, Page};
+use crate::background::Background;
+use crate::node::Node;
+use crate::nodes::Nodes;
 
 /// The "Add node" form: a pairing link from the other node, and what this device is called there.
 struct Adding {
@@ -45,21 +34,19 @@ pub struct Commands(pub async_channel::Sender<Command>);
 impl gpui::Global for Commands {}
 
 pub struct Shell {
-    nodes: Vec<Node>,
+    background: Entity<Background>,
+    /// The nodes' pages, in the background's order.
+    apps: Vec<Entity<App>>,
     current: usize,
-    tray: Tray,
     adding: Option<Adding>,
-    /// The prompt window, while it is open.
-    prompt_window: Option<gpui::WindowHandle<gpui_component::Root>>,
-    /// The prompts the open prompt window has shown, and those it showed when it was closed by hand ("Later"): those
-    /// don't open it again; only a new prompt does.
-    windowed: HashSet<Key>,
-    dismissed: HashSet<Key>,
 }
 
 impl Shell {
-    pub fn new(local: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (tray, clicks) = crate::tray::start_shared();
+    pub fn new(
+        background: &Entity<Background>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (commands, incoming) = async_channel::unbounded();
         cx.set_global(Commands(commands));
         cx.spawn_in(window, async move |shell, cx| {
@@ -75,149 +62,74 @@ impl Shell {
             }
         })
         .detach();
-        // A click on the tray shows the prompts waiting, in their window; with none, the app.
-        cx.spawn(async move |shell, cx| {
-            while clicks.recv().await.is_ok() {
-                let shown = shell.update(cx, |shell: &mut Self, cx| {
-                    if !shell.open_prompts(cx) {
-                        cx.activate(true);
-                    }
-                    cx.notify();
-                });
-                if shown.is_err() {
-                    break;
-                }
-            }
+        let mut shell = Self {
+            background: background.clone(),
+            apps: Vec::new(),
+            current: 0,
+            adding: None,
+        };
+        shell.follow_nodes(window, cx);
+        cx.observe_in(background, window, |shell, _, window, cx| {
+            shell.follow_nodes(window, cx);
         })
         .detach();
-        let mut shell = Self {
-            nodes: Vec::new(),
-            current: 0,
-            tray,
-            adding: None,
-            prompt_window: None,
-            windowed: HashSet::new(),
-            dismissed: HashSet::new(),
-        };
-        shell.open("This machine".into(), local, None, window, cx);
-        for remote in Nodes::load().node {
-            if let Ok(key) = crate::nodes::device_key() {
-                let target = Target::Remote {
-                    node: remote.clone(),
-                    key,
-                };
-                shell.open(remote.name.clone().into(), target, Some(remote), window, cx);
-            }
-        }
         shell
     }
 
-    fn open(
-        &mut self,
-        name: SharedString,
-        target: Target,
-        remote: Option<RemoteNode>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let index = self.nodes.len();
-        let tray = self.tray.for_node(index);
-        let (requests, updates, sender) = crate::backend::start(target);
-        let app = cx.new(|cx| App::new(requests, updates, sender, tray, window, cx));
-        // A node's notification or tray click shows that node.
-        cx.subscribe(&app, move |shell, _, _: &Activate, cx| {
-            shell.current = index;
-            shell.adding = None;
-            cx.notify();
-        })
-        .detach();
+    /// Pages for the nodes there are: those of nodes still there are kept, as is the one shown.
+    fn follow_nodes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let nodes: Vec<_> = self
+            .background
+            .read(cx)
+            .nodes()
+            .iter()
+            .map(|entry| entry.node.clone())
+            .collect();
+        let shown = self.apps.get(self.current).cloned();
+        let mut known = std::mem::take(&mut self.apps);
+        for node in nodes {
+            let app = if let Some(at) = known.iter().position(|app| *app.read(cx).node() == node) {
+                known.swap_remove(at)
+            } else {
+                Self::open(node, window, cx)
+            };
+            self.apps.push(app);
+        }
+        self.current = shown
+            .and_then(|shown| self.apps.iter().position(|app| *app == shown))
+            .unwrap_or(0);
+        cx.notify();
+    }
+
+    fn open(node: Entity<Node>, window: &mut Window, cx: &mut Context<Self>) -> Entity<App> {
+        let app = cx.new(|cx| App::new(node, window, cx));
         cx.subscribe(&app, |shell, _, _: &OpenPrompts, cx| {
-            shell.open_prompts(cx);
+            shell.background.update(cx, Background::open_prompts);
         })
         .detach();
-        let model = app.read(cx).source(name.clone()).model;
-        cx.observe(&model, |shell, _, cx| shell.follow_prompts(cx))
-            .detach();
-        self.nodes.push(Node { name, app, remote });
+        app
     }
 
-    /// Shows the prompt window when asked to (Prompts in the rail, the tray, a notification): opened again even for
-    /// prompts it was closed on, or raised. Whether any prompt waits to be shown.
-    fn open_prompts(&mut self, cx: &mut Context<Self>) -> bool {
-        let waiting: Vec<Key> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .flat_map(|(index, node)| {
-                let model = node.app.read(cx).source(node.name.clone()).model;
-                model
-                    .read(cx)
-                    .prompts
-                    .keys()
-                    .map(|id| (index, *id))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if waiting.is_empty() {
-            return false;
-        }
-        if let Some(handle) = self.prompt_window
-            && handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        {
-            return true;
-        }
-        self.prompt_window = None;
-        self.dismissed.clear();
-        let sources = self
-            .nodes
-            .iter()
-            .map(|node| node.app.read(cx).source(node.name.clone()))
-            .collect();
-        self.prompt_window = crate::views::prompt_window::open(sources, cx);
-        self.windowed = waiting.into_iter().collect();
-        true
+    /// Whether the form to add a node is open.
+    pub fn adding(&self) -> bool {
+        self.adding.is_some()
     }
 
-    /// Opens the prompt window when a prompt this client is to be notified of arrives, and notes what the window
-    /// shows while it is open.
-    fn follow_prompts(&mut self, cx: &mut Context<Self>) {
-        let mut waiting: Vec<(Key, bool)> = Vec::new();
-        for (index, node) in self.nodes.iter().enumerate() {
-            let source = node.app.read(cx).source(node.name.clone());
-            for (id, prompt) in &source.model.read(cx).prompts {
-                waiting.push(((index, *id), prompt.notify));
-            }
-        }
-        // Closed (by hand, or by itself when nothing waited): what it showed isn't shown again.
-        if let Some(handle) = self.prompt_window
-            && handle.update(cx, |_, _, _| ()).is_err()
-        {
-            self.prompt_window = None;
-            self.dismissed.extend(self.windowed.drain());
-        }
-        self.dismissed
-            .retain(|key| waiting.iter().any(|(k, _)| k == key));
-        if self.prompt_window.is_some() {
-            self.windowed.extend(waiting.iter().map(|(k, _)| *k));
+    /// The node shown and its page.
+    pub fn place(&self, cx: &gpui::App) -> Option<(usize, Page)> {
+        let app = self.apps.get(self.current)?;
+        Some((self.current, app.read(cx).shown()))
+    }
+
+    /// Shows a page of a node.
+    pub fn show(&mut self, index: usize, page: Page, cx: &mut Context<Self>) {
+        let Some(app) = self.apps.get(index) else {
             return;
-        }
-        let new = waiting
-            .iter()
-            .any(|(key, notify)| *notify && !self.dismissed.contains(key));
-        if !new {
-            return;
-        }
-        let sources = self
-            .nodes
-            .iter()
-            .map(|node| node.app.read(cx).source(node.name.clone()))
-            .collect();
-        self.prompt_window = crate::views::prompt_window::open(sources, cx);
-        if self.prompt_window.is_some() {
-            self.windowed = waiting.into_iter().map(|(k, _)| k).collect();
-        }
+        };
+        app.update(cx, |app, cx| app.go(page, cx));
+        self.current = index;
+        self.adding = None;
+        cx.notify();
     }
 
     fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -248,7 +160,9 @@ impl Shell {
             return;
         }
         let relays: Vec<String> = self
-            .nodes
+            .background
+            .read(cx)
+            .nodes()
             .iter()
             .filter_map(|n| n.remote.as_ref())
             .flat_map(|r| r.relays.clone())
@@ -256,6 +170,7 @@ impl Shell {
         adding.busy = true;
         adding.error = None;
         cx.notify();
+        let background = self.background.clone();
         cx.spawn(async move |shell, cx| {
             let paired = cx
                 .background_executor()
@@ -270,19 +185,15 @@ impl Shell {
                     Ok::<_, String>((node, key))
                 })
                 .await;
+            // Also when the window was closed meanwhile.
+            let paired = paired.map(|(node, key)| {
+                background.update(cx, |background, cx| background.add_remote(node, key, cx));
+            });
             let _ = shell.update_in(cx, |shell: &mut Self, window, cx| match paired {
-                Ok((node, key)) => {
+                Ok(()) => {
                     shell.adding = None;
-                    let target = Target::Remote {
-                        node: node.clone(),
-                        key,
-                    };
-                    shell
-                        .nodes
-                        .retain(|n| n.remote.as_ref().is_none_or(|r| r.id != node.id));
-                    shell.open(node.name.clone().into(), target, Some(node), window, cx);
-                    shell.current = shell.nodes.len() - 1;
-                    cx.notify();
+                    shell.follow_nodes(window, cx);
+                    shell.current = shell.apps.len().saturating_sub(1);
                 }
                 Err(error) => {
                     if let Some(adding) = shell.adding.as_mut() {
@@ -299,7 +210,9 @@ impl Shell {
     /// Forgets a remote node (it stays paired on that node until unpaired there).
     fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(id) = self
-            .nodes
+            .background
+            .read(cx)
+            .nodes()
             .get(index)
             .and_then(|n| n.remote.as_ref())
             .map(|r| r.id.clone())
@@ -309,9 +222,8 @@ impl Shell {
         let mut nodes = Nodes::load();
         nodes.node.retain(|n| n.id != id);
         let _ = nodes.save();
-        self.nodes.remove(index);
-        self.current = 0;
-        cx.notify();
+        self.background
+            .update(cx, |background, cx| background.remove(&id, cx));
     }
 
     fn adding_form(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -364,6 +276,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let nodes = self.background.read(cx).nodes();
         // With this machine's node alone there is nothing to choose: no column (Add node is on the Devices page).
         let column = v_flex()
             .w(px(168.))
@@ -383,9 +296,9 @@ impl Render for Shell {
                     .text_color(theme.sidebar_foreground)
                     .child("Nodes"),
             )
-            .children(self.nodes.iter().enumerate().map(|(index, node)| {
+            .children(nodes.iter().enumerate().map(|(index, node)| {
                 let selected = index == self.current && self.adding.is_none();
-                let waiting = node.app.read(cx).waiting(cx);
+                let waiting = node.node.read(cx).waiting(cx);
                 crate::views::rail::item(
                     SharedString::from(format!("node-{index}")),
                     Some(gpui_component::Icon::new(if node.remote.is_some() {
@@ -428,9 +341,9 @@ impl Render for Shell {
         let main = if self.adding.is_some() {
             self.adding_form(cx)
         } else {
-            self.nodes.get(self.current).map_or_else(
+            self.apps.get(self.current).map_or_else(
                 || div().into_any_element(),
-                |n| n.app.clone().into_any_element(),
+                |app| app.clone().into_any_element(),
             )
         };
         v_flex()
@@ -447,7 +360,7 @@ impl Render for Shell {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(self.nodes.len() > 1, |shell| shell.child(column))
+                    .when(self.apps.len() > 1, |shell| shell.child(column))
                     .child(div().flex_1().min_w_0().h_full().child(main)),
             )
     }

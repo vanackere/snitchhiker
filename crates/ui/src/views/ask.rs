@@ -353,6 +353,17 @@ impl PromptCard {
         }
     }
 
+    /// In another window than before, with what was chosen: not armed until it has been seen there.
+    pub fn moved(&mut self) {
+        self.shown = Instant::now();
+        self.focus = Focus::default();
+    }
+
+    /// Names the node it comes from, when there are several.
+    pub fn set_node(&mut self, node: Option<SharedString>) {
+        self.node = node;
+    }
+
     /// The prompt as the node sends it again (another version joined, more time given).
     pub fn set_prompt(&mut self, prompt: v1::Prompt, cx: &mut Context<Self>) {
         if prompt != self.prompt {

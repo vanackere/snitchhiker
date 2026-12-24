@@ -1,16 +1,26 @@
 //! The tray icon (a `StatusNotifierItem` on the session bus): a shield, with the number of prompts waiting on a red
-//! badge, and "needs attention" while there are any. Clicking it shows the app. Without a tray (no
-//! `StatusNotifierWatcher`) there is simply no icon; one that starts later finds the item when it registers.
+//! badge, and "needs attention" while there are any. Clicking it shows the app, or its menu ([`crate::menu`]). Without a
+//! tray (no `StatusNotifierWatcher`) there is simply no icon; one that starts later finds the item when it registers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 
 use futures_lite::StreamExt as _;
 use zbus::OwnedObjectPath;
 use zbus::object_server::SignalEmitter;
 
-use crate::backend::Update;
+use crate::menu::{self, Menu};
+
+/// What a click on the icon, or on an item of its menu, asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    /// The window.
+    Open,
+    /// The prompts waiting, or the window when none does.
+    Prompts,
+    Quit,
+}
 
 /// What the item shows: how many prompts wait, and whether alerts are open.
 #[derive(Clone)]
@@ -20,6 +30,8 @@ pub struct Tray {
     counts: Arc<std::sync::Mutex<std::collections::HashMap<usize, u32>>>,
     /// Which node this handle counts for.
     node: usize,
+    /// Whether a tray shows the icon.
+    registered: Arc<AtomicBool>,
     changed: async_channel::Sender<()>,
 }
 
@@ -33,6 +45,11 @@ impl Tray {
         }
     }
 
+    /// Whether a tray shows the icon: the app can be reached without its window.
+    pub fn registered(&self) -> bool {
+        self.registered.load(Ordering::Relaxed)
+    }
+
     /// Shows `count` prompts waiting on this handle's node.
     pub fn set(&self, count: u32) {
         let total = {
@@ -40,7 +57,11 @@ impl Tray {
                 .counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            counts.insert(self.node, count);
+            if count == 0 {
+                counts.remove(&self.node);
+            } else {
+                counts.insert(self.node, count);
+            }
             counts.values().copied().fold(0_u32, u32::saturating_add)
         };
         if self.prompts.swap(total, Ordering::Relaxed) != total {
@@ -51,7 +72,7 @@ impl Tray {
 
 struct Item {
     prompts: Arc<AtomicU32>,
-    updates: async_channel::Sender<Update>,
+    clicks: async_channel::Sender<Click>,
 }
 
 /// Icons in sizes: (width, height, ARGB32 pixels).
@@ -126,22 +147,22 @@ impl Item {
 
     #[zbus(property)]
     fn menu(&self) -> OwnedObjectPath {
-        OwnedObjectPath::try_from("/NO_DBUSMENU").unwrap_or_default()
+        OwnedObjectPath::try_from(menu::PATH).unwrap_or_default()
     }
 
     async fn activate(&self, x: i32, y: i32) {
         let _ = (x, y);
-        let _ = self.updates.send(Update::ShowPrompts).await;
+        let _ = self.clicks.send(Click::Prompts).await;
     }
 
     async fn secondary_activate(&self, x: i32, y: i32) {
         let _ = (x, y);
-        let _ = self.updates.send(Update::ShowPrompts).await;
+        let _ = self.clicks.send(Click::Prompts).await;
     }
 
     async fn context_menu(&self, x: i32, y: i32) {
         let _ = (x, y);
-        let _ = self.updates.send(Update::ShowPrompts).await;
+        let _ = self.clicks.send(Click::Prompts).await;
     }
 
     fn scroll(&self, delta: i32, orientation: &str) {
@@ -181,48 +202,50 @@ fn title(count: u32) -> String {
     }
 }
 
-/// Starts the tray icon for every node: its clicks come out of the returned receiver.
-pub fn start_shared() -> (Tray, async_channel::Receiver<Update>) {
+/// Starts the tray icon for every node, on a thread of its own: its clicks come out of the returned receiver.
+pub fn start() -> (Tray, async_channel::Receiver<Click>) {
     let (clicks, clicked) = async_channel::unbounded();
-    (start(clicks), clicked)
-}
-
-/// Starts the tray icon on a thread of its own; clicks become `Update::ShowPrompts`.
-pub fn start(updates: async_channel::Sender<Update>) -> Tray {
     let (changed, incoming) = async_channel::unbounded();
     let tray = Tray {
         prompts: Arc::new(AtomicU32::new(0)),
         counts: Arc::default(),
         node: 0,
+        registered: Arc::default(),
         changed,
     };
     let prompts = Arc::clone(&tray.prompts);
+    let registered = Arc::clone(&tray.registered);
     let _ = thread::Builder::new()
         .name("tray".to_owned())
         .spawn(move || {
             // Without a session bus there is no tray.
-            let _ = zbus::block_on(run(prompts, updates, &incoming));
+            let _ = zbus::block_on(run(prompts, clicks, &registered, &incoming));
+            registered.store(false, Ordering::Relaxed);
         });
-    tray
+    (tray, clicked)
 }
 
 const PATH: &str = "/StatusNotifierItem";
 
 async fn run(
     prompts: Arc<AtomicU32>,
-    updates: async_channel::Sender<Update>,
+    clicks: async_channel::Sender<Click>,
+    registered: &AtomicBool,
     changed: &async_channel::Receiver<()>,
 ) -> zbus::Result<()> {
     let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     let connection = zbus::connection::Builder::session()
         .name(name.as_str())
-        .serve_at(PATH, Item { prompts, updates })
+        .serve_at(menu::PATH, Menu::new(Arc::clone(&prompts), clicks.clone()))
+        .serve_at(PATH, Item { prompts, clicks })
         .build()
         .await?;
     let register = || async {
-        if let Ok(watcher) = WatcherProxy::new(&connection).await {
-            let _ = watcher.register_status_notifier_item(&name).await;
-        }
+        let known = match WatcherProxy::new(&connection).await {
+            Ok(watcher) => watcher.register_status_notifier_item(&name).await.is_ok(),
+            Err(_) => false,
+        };
+        registered.store(known, Ordering::Relaxed);
     };
     register().await;
     // A tray that starts (or restarts) later: register with it.
@@ -231,6 +254,7 @@ async fn run(
         .receive_name_owner_changed_with_args(&[(0, "org.kde.StatusNotifierWatcher")])
         .await?;
     let emitter = SignalEmitter::new(&connection, PATH)?;
+    let menu_emitter = SignalEmitter::new(&connection, menu::PATH)?;
     loop {
         enum Next {
             Changed,
@@ -256,6 +280,11 @@ async fn run(
                 Item::new_attention_icon(&emitter).await?;
                 Item::new_tool_tip(&emitter).await?;
                 Item::new_title(&emitter).await?;
+                let menu = connection
+                    .object_server()
+                    .interface::<_, Menu>(menu::PATH)
+                    .await?;
+                menu.get_mut().await.changed(&menu_emitter).await?;
             }
         }
     }

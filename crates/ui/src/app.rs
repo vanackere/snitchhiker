@@ -12,9 +12,9 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::table::{DataTable, TableEvent, TableState};
 use gpui_component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 
-use crate::backend::{Request, Update};
+use crate::backend::Request;
 use crate::model::{Changed, Model};
-use crate::notify::{self, Notice};
+use crate::node::Node;
 use crate::views::alerts::Alerts;
 use crate::views::connections::ConnectionsTable;
 use crate::views::events::{self, EventsPage, EventsTable};
@@ -47,11 +47,6 @@ pub enum Page {
     Settings,
 }
 
-/// Emitted when a node asks to be shown (a notification or the tray was clicked).
-pub struct Activate;
-
-impl gpui::EventEmitter<Activate> for App {}
-
 /// Emitted when the prompts are to be shown: the prompt window opened, or raised (Prompts in the rail, the sign
 /// above the pages, a notification).
 pub struct OpenPrompts;
@@ -59,6 +54,7 @@ pub struct OpenPrompts;
 impl gpui::EventEmitter<OpenPrompts> for App {}
 
 pub struct App {
+    node: Entity<Node>,
     model: Entity<Model>,
     page: Page,
     proposals: Entity<crate::views::proposals::Proposals>,
@@ -84,18 +80,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(
-        requests: mpsc::Sender<Request>,
-        updates: async_channel::Receiver<Update>,
-        updates_sender: async_channel::Sender<Update>,
-        tray: crate::tray::Tray,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(node: Entity<Node>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // The preferences first: the tables' columns are laid out with the widths kept there.
         let prefs = crate::prefs::Prefs::load();
         cx.set_global(prefs.clone());
-        let model = cx.new(|_| Model::default());
+        node.update(cx, Node::shown);
+        cx.on_release(|app, cx| app.node.update(cx, Node::hidden))
+            .detach();
+        let model = node.read(cx).model().clone();
+        let requests = node.read(cx).requests().clone();
         let proposals = cx
             .new(|cx| crate::views::proposals::Proposals::new(model.clone(), requests.clone(), cx));
         let events = cx.new(|cx| {
@@ -129,6 +122,9 @@ impl App {
                 cx,
             )
         });
+        // What the node's model holds already, from a window before.
+        rules.update(cx, |table, cx| table.delegate_mut().recompute(cx));
+        connections.update(cx, |table, cx| table.delegate_mut().recompute(cx));
         Self::explain_on_double_click(&events, window, cx);
         crate::columns::keep("events", &events, cx);
         crate::columns::keep("rules", &rules, cx);
@@ -144,7 +140,6 @@ impl App {
             }
         })
         .detach();
-        let notices = notify::start(requests.clone(), updates_sender);
         let own_requests = requests.clone();
         for request in [
             Request::Status,
@@ -161,8 +156,10 @@ impl App {
             cx.new(|cx| RulesPage::new(model.clone(), requests.clone(), rules.clone(), window, cx));
         let events_page = cx
             .new(|cx| EventsPage::new(model.clone(), requests.clone(), events.clone(), window, cx));
-        Self::fold_updates(updates, requests, notices, tray, cx);
+        cx.subscribe(&node, |app, _, changed, cx| app.follow(changed, cx))
+            .detach();
         Self {
+            node,
             model,
             page: Page::Events,
             proposals,
@@ -186,127 +183,55 @@ impl App {
         }
     }
 
-    /// The backend's updates, folded into the model on the UI thread.
-    fn fold_updates(
-        updates: async_channel::Receiver<Update>,
-        requests: mpsc::Sender<Request>,
-        notices: async_channel::Sender<Notice>,
-        tray: crate::tray::Tray,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            while let Ok(update) = updates.recv().await {
-                let applied = this.update(cx, |app: &mut Self, cx| {
-                    // Each prompt, and whether it was to be notified about.
-                    let before: std::collections::HashMap<u64, bool> = app
-                        .model
-                        .read(cx)
-                        .prompts
-                        .iter()
-                        .map(|(id, p)| (*id, p.notify))
-                        .collect();
-                    let changed = app.model.update(cx, |model, cx| {
-                        let changed = model.apply(update);
-                        cx.notify();
-                        changed
-                    });
-                    // A notification for every prompt the node's routing says to notify about (when it opens, or when
-                    // it is escalated to this client), and down with those resolved.
-                    let prompts = &app.model.read(cx).prompts;
-                    for (id, prompt) in prompts {
-                        if prompt.notify && before.get(id) != Some(&true) {
-                            let _ = notices.try_send(Notice::Show(Box::new(prompt.clone())));
-                        }
-                    }
-                    for id in before.keys().filter(|id| !prompts.contains_key(id)) {
-                        let _ = notices.try_send(Notice::Close(*id));
-                    }
-                    tray.set(u32::try_from(prompts.len()).unwrap_or(u32::MAX));
-                    match changed {
-                        Changed::RulesOnNode => {
-                            let _ = requests.send(Request::Rules);
-                            let _ = requests.send(Request::Status);
-                            let _ = requests.send(Request::Changes);
-                            let _ = requests.send(Request::Policy);
-                            let _ = requests.send(Request::SystemFirewall);
-                        }
-                        Changed::Events => {
-                            // New rows only: the columns (their widths and sorting) stay as they are.
-                            app.events.update(cx, |_, cx| cx.notify());
-                            // A query matching little: older history is looked through until a screenful is found.
-                            if app.model.read(cx).events.len() < 100 {
-                                events::request_page(&app.model, &requests, cx);
-                            }
-                            // New connections: the live list is listed again while it is shown.
-                            if app.page == Page::Connections {
-                                let _ = requests.send(Request::Connections);
-                            }
-                        }
-                        Changed::Connections => app.connections.update(cx, |table, cx| {
-                            table.delegate_mut().recompute(cx);
-                            cx.notify();
-                        }),
-                        Changed::Rules => app.rules.update(cx, |table, cx| {
-                            table.delegate_mut().recompute(cx);
-                            cx.notify();
-                        }),
-                        Changed::ShowPrompts => cx.emit(OpenPrompts),
-                        Changed::ShowApprovals => {
-                            app.page = Page::Devices;
-                            app.devices.read(cx).refresh();
-                            cx.emit(Activate);
-                            cx.activate(true);
-                        }
-                        Changed::ShowAlerts => {
-                            app.page = Page::Alerts;
-                            app.alerts.read(cx).refresh();
-                            cx.emit(Activate);
-                            cx.activate(true);
-                        }
-                        Changed::Alert => {
-                            if let Some(alert) = app.model.read(cx).alerts.first() {
-                                let _ = notices.try_send(Notice::Alert(alert.clone()));
-                            }
-                        }
-                        Changed::AlertsOnNode => {
-                            let _ = requests.send(Request::Alerts);
-                        }
-                        Changed::Proposal(id) => {
-                            if let Some(proposal) = app.model.read(cx).proposals.get(&id) {
-                                let _ =
-                                    notices.try_send(Notice::Proposal(Box::new(proposal.clone())));
-                            }
-                        }
-                        Changed::ShowProposals => {
-                            app.page = Page::Proposals;
-                            app.proposals.read(cx).refresh();
-                            cx.emit(Activate);
-                            cx.activate(true);
-                        }
-                        Changed::Prompts | Changed::Status | Changed::Nothing => {}
-                    }
-                    cx.notify();
-                });
-                if applied.is_err() {
-                    break;
+    /// What an update changed on the node, for the pages.
+    fn follow(&mut self, changed: &Changed, cx: &mut Context<Self>) {
+        match changed {
+            Changed::RulesOnNode => {
+                for request in [
+                    Request::Rules,
+                    Request::Status,
+                    Request::Changes,
+                    Request::Policy,
+                    Request::SystemFirewall,
+                ] {
+                    let _ = self.requests.send(request);
                 }
             }
-        })
-        .detach();
-    }
-
-    /// The node's model and where its requests go: for the prompt window.
-    pub fn source(&self, name: gpui::SharedString) -> crate::views::prompt_window::Source {
-        crate::views::prompt_window::Source {
-            name,
-            model: self.model.clone(),
-            requests: self.requests.clone(),
+            Changed::Events => {
+                // New rows only: the columns (their widths and sorting) stay as they are.
+                self.events.update(cx, |_, cx| cx.notify());
+                // A query matching little: older history is looked through until a screenful is found.
+                if self.model.read(cx).events.len() < 100 {
+                    events::request_page(&self.model, &self.requests, cx);
+                }
+                // New connections: the live list is listed again while it is shown.
+                if self.page == Page::Connections {
+                    let _ = self.requests.send(Request::Connections);
+                }
+            }
+            Changed::Connections => self.connections.update(cx, |table, cx| {
+                table.delegate_mut().recompute(cx);
+                cx.notify();
+            }),
+            Changed::Rules => self.rules.update(cx, |table, cx| {
+                table.delegate_mut().recompute(cx);
+                cx.notify();
+            }),
+            Changed::AlertsOnNode => {
+                let _ = self.requests.send(Request::Alerts);
+            }
+            _ => {}
         }
+        cx.notify();
     }
 
-    /// How many prompts wait on this node.
-    pub fn waiting(&self, cx: &gpui::App) -> usize {
-        self.model.read(cx).prompts.len()
+    pub fn shown(&self) -> Page {
+        self.page
+    }
+
+    /// The node it shows.
+    pub fn node(&self) -> &Entity<Node> {
+        &self.node
     }
 
     /// A double-click on an event says why it was decided so, as its info button does.
@@ -326,7 +251,7 @@ impl App {
     }
 
     /// Shows `page`, asking the node for what it lists afresh.
-    fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         // The prompts are answered in their window, not on a page.
         if page == Page::Prompts {
             cx.emit(OpenPrompts);
