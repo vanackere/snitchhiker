@@ -591,6 +591,23 @@ pub fn reject_fails_at_once() -> Result<(), String> {
     )
 }
 
+/// A rule until the daemon restarts decides nothing after a restart, from the first connection on.
+pub fn an_until_restart_rule_ends_with_the_daemon() -> Result<(), String> {
+    let settings = "mode = \"enforce\"\nno_match = \"deny\"\n";
+    let mut daemon = Running::start("until-restart", settings)?;
+    let (_listener, port) = listener()?;
+    daemon.cli(&["rules", "add", "allow", "--port", &port.to_string()])?;
+    let rules = daemon.cli(&["rules"])?;
+    daemon.cli(&["rules", "edit", "1", "expires", "until-restart"])?;
+    let before = mallory_connects(port)?;
+    daemon.restart(settings)?;
+    let after = mallory_connects(port)?;
+    let left = daemon.cli(&["rules"])?;
+    daemon.stop()?;
+    check(before, "the rule didn't hold before the restart", &rules)?;
+    check(!after, "the rule still held after the restart", &left)
+}
+
 /// The packaged service: systemd reports it active only once the table is in place, and it stops cleanly.
 pub fn service_starts_ready_and_stops() -> Result<(), String> {
     let _ = std::fs::remove_file(PIDFILE);

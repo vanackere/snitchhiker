@@ -177,25 +177,25 @@ impl Daemon {
         if let Some(parent) = config.database.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let store = Store::open(&config.database)?;
+        let mut store = Store::open(&config.database)?;
         let blocklists = load_blocklists(&config, &store)?;
-        let (rules, mut agents) = compile(&config, &store, &blocklists)?;
-        info!(rules = rules.len(), "rules loaded");
-        // Agents whose proposals wait, to expire them if the agent ends.
-        agents.extend(waiting_agents(&store)?);
         // The programs first: from the moment the table is in place, every new flow's owner must be known.
         let attribution = Attribution::load()?;
         // The queues before the table: a queue another program holds fails the start with nothing put in place.
         let (queues, writers) = bind_queues(&config)?;
+        // The queues are this daemon's: no other runs. Until-restart rules from before end here, before the rules are
+        // compiled.
+        store.delete_until_restart()?;
+        let (rules, mut agents) = compile(&config, &store, &blocklists)?;
+        info!(rules = rules.len(), "rules loaded");
+        // Agents whose proposals wait, to expire them if the agent ends.
+        agents.extend(waiting_agents(&store)?);
         let table = table_of(&config);
         install(&table)?;
         info!(queues = config.queues, mode = ?config.mode, "table installed");
         // From here on a failed start takes the tables back out: a daemon that isn't running is never in the way.
         let mut installed = Installed(true);
 
-        // Until-restart rules from before don't apply any more.
-        let mut store = store;
-        store.delete_until_restart()?;
         let (sender, receiver) = sync_channel(EVENT_QUEUE);
         let store = Arc::new(crate::locked::Locked::new(store));
         let policy = Effective::of(&config, &store.lock().policy()?);

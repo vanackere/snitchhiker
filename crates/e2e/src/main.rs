@@ -167,6 +167,10 @@ const SCENARIOS: &[Scenario] = &[
     ),
     ("daemon/enforces-rules", daemon::enforces_rules),
     (
+        "daemon/an-until-restart-rule-ends-with-the-daemon",
+        daemon::an_until_restart_rule_ends_with_the_daemon,
+    ),
+    (
         "daemon/alerts-reach-the-webhook-signed",
         daemon::alerts_reach_the_webhook_signed,
     ),
