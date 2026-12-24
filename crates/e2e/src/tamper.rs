@@ -100,7 +100,9 @@ pub fn disguised_clients_are_refused() -> Result<(), String> {
     daemon.stop()?;
     check(genuine_ok, "the genuine client didn't get in", &genuine)?;
     check(
-        !link_ok && link.contains("Operation not permitted"),
+        // uutils' ln, Ubuntu's, says it in other words than GNU's.
+        !link_ok
+            && (link.contains("Operation not permitted") || link.contains("Permission denied")),
         "mallory hard-linked the setgid client",
         &link,
     )?;
