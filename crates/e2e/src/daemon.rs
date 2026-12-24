@@ -665,6 +665,27 @@ pub fn a_table_removed_during_the_start_is_put_back() -> Result<(), String> {
     )
 }
 
+/// The system firewall turned off by the user stays off, and isn't taken for a table someone else removed.
+pub fn turning_the_system_firewall_off_is_no_tampering() -> Result<(), String> {
+    let mut daemon = Running::start("system-off", "mode = \"monitor\"\n")?;
+    let mut left = 0;
+    for _ in 0..40 {
+        daemon.cli(&["system", "on"])?;
+        daemon.cli(&["system", "off"])?;
+        thread::sleep(Duration::from_millis(20));
+        if run("nft", &["list", "tables"])?.contains("snitchhiker_system") {
+            left += 1;
+        }
+    }
+    let alerts = daemon.cli(&["alerts"])?;
+    daemon.stop()?;
+    check(
+        left == 0 && !alerts.contains("table_removed"),
+        "the system firewall came back after it was turned off",
+        &format!("{left} times of 40\n{alerts}"),
+    )
+}
+
 /// The packaged service: systemd reports it active only once the table is in place, and it stops cleanly.
 pub fn service_starts_ready_and_stops() -> Result<(), String> {
     let _ = std::fs::remove_file(PIDFILE);

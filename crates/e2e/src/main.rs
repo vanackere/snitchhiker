@@ -179,6 +179,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::a_table_removed_during_the_start_is_put_back,
     ),
     (
+        "daemon/turning-the-system-firewall-off-is-no-tampering",
+        daemon::turning_the_system_firewall_off_is_no_tampering,
+    ),
+    (
         "daemon/alerts-reach-the-webhook-signed",
         daemon::alerts_reach_the_webhook_signed,
     ),

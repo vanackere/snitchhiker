@@ -156,8 +156,8 @@ pub struct Daemon {
     pub shared: Arc<Shared>,
     store: Arc<crate::locked::Locked>,
     table: Table,
-    /// Whether the tables are to be there: false once they are taken out for good. Held while they change.
-    tables: Mutex<bool>,
+    /// What is to be in place. Held while the tables change, before the store's lock when both are.
+    tables: Mutex<Tables>,
     /// A change of the system firewall waiting to be confirmed.
     trial: Mutex<Trial>,
     /// Paired devices over the network.
@@ -166,12 +166,49 @@ pub struct Daemon {
     pub approvals: crate::approvals::Approvals,
 }
 
+/// The tables the daemon has in place, and puts back when someone removes them.
+struct Tables {
+    /// False once they are taken out for good.
+    kept: bool,
+    /// The system firewall installed, if it is on.
+    system: Option<snitchhiker_core::system::Firewall>,
+}
+
 /// A system firewall change on trial: reverted to `previous` at `reverts_at_ms` unless confirmed first.
 #[derive(Default)]
 struct Trial {
     /// Counts trials, so a timer only reverts its own.
     generation: u64,
     pending: Option<(u64, snitchhiker_core::system::Firewall)>,
+}
+
+impl Tables {
+    /// The daemon's table in place, and `firewall` as last set: a rule the kernel refuses mustn't keep the daemon from
+    /// deciding.
+    fn with_system(firewall: &snitchhiker_core::system::Firewall, config: &Config) -> Self {
+        let mut tables = Self {
+            kept: true,
+            system: None,
+        };
+        if let Err(error) = tables.apply(firewall, config) {
+            error!(%error, "installing the system firewall");
+        }
+        tables
+    }
+
+    /// Makes the kernel's system table what `firewall` says, unless the tables were taken out for good.
+    fn apply(
+        &mut self,
+        firewall: &snitchhiker_core::system::Firewall,
+        config: &Config,
+    ) -> std::io::Result<()> {
+        if !self.kept {
+            return Err(std::io::Error::other("the daemon is stopping"));
+        }
+        crate::system::apply(firewall, config)?;
+        self.system = firewall.enabled.then(|| firewall.clone());
+        Ok(())
+    }
 }
 
 impl Daemon {
@@ -270,16 +307,13 @@ impl Daemon {
                 .spawn(move || write_loop(&shared, &store, &receiver))?;
         }
         check_marker(&shared, &store.lock());
-        // The system firewall as last set: a rule the kernel refuses mustn't keep the daemon from deciding.
         let firewall = store.lock().system_firewall()?;
-        if let Err(error) = crate::system::apply(&firewall, &shared.config) {
-            error!(%error, "installing the system firewall");
-        }
+        let tables = Mutex::new(Tables::with_system(&firewall, &shared.config));
         let daemon = Arc::new(Self {
             shared,
             store,
             table,
-            tables: Mutex::new(true),
+            tables,
             trial: Mutex::new(Trial::default()),
             remote: crate::remote::Remote::default(),
             approvals: crate::approvals::Approvals::default(),
@@ -505,9 +539,9 @@ impl Daemon {
 
     /// Puts back the tables that should be there and aren't, with an alert. Fails if it couldn't tell, or put one back:
     /// `failed` keeps those an alert already said so of, for the next try.
-    fn check_tables(&self, failed: &mut Vec<&'static str>) -> Result<(), Error> {
-        let kept = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*kept {
+    fn check_tables(&self, failed: &mut Vec<&'static str>) -> std::io::Result<()> {
+        let tables = self.tables();
+        if !tables.kept {
             return Ok(());
         }
         let mut told = |which, put_back: &std::io::Result<()>| {
@@ -523,27 +557,23 @@ impl Daemon {
             result = install(&self.table);
             told("the daemon's", &result);
         }
-        let firewall = self.store().system_firewall()?;
-        if firewall.enabled && table_missing(crate::system::TABLE)? {
-            let put_back = crate::system::apply(&firewall, &self.shared.config);
+        if let Some(firewall) = &tables.system
+            && table_missing(crate::system::TABLE)?
+        {
+            let put_back = crate::system::apply(firewall, &self.shared.config);
             told("the system firewall's", &put_back);
             result = result.and(put_back);
         }
-        Ok(result?)
+        result
+    }
+
+    fn tables(&self) -> std::sync::MutexGuard<'_, Tables> {
+        self.tables.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// From here on nothing puts the tables in place: they are about to be taken out for good.
     fn leave_tables(&self) {
-        *self.tables.lock().unwrap_or_else(PoisonError::into_inner) = false;
-    }
-
-    /// Makes the kernel's system table what `firewall` says, unless the tables were taken out for good.
-    fn apply_firewall(&self, firewall: &snitchhiker_core::system::Firewall) -> std::io::Result<()> {
-        let kept = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*kept {
-            return Err(std::io::Error::other("the daemon is stopping"));
-        }
-        crate::system::apply(firewall, &self.shared.config)
+        self.tables().kept = false;
     }
 
     fn raise_table_removed(&self, which: &str, put_back: &std::io::Result<()>) {
@@ -942,8 +972,9 @@ impl Daemon {
     /// Reads the rules again and swaps them in.
     /// Makes the kernel's system table what the store says.
     pub fn apply_system(&self) -> Result<(), Error> {
+        let mut tables = self.tables();
         let firewall = self.store().system_firewall()?;
-        self.apply_firewall(&firewall)?;
+        tables.apply(&firewall, &self.shared.config)?;
         Ok(())
     }
 
@@ -955,9 +986,11 @@ impl Daemon {
         app: &str,
         revert_after: Option<Duration>,
     ) -> Result<u64, Error> {
+        // Until it is recorded: the kernel and the store get the same one of two changes made at once.
+        let mut tables = self.tables();
         let before = self.store().system_firewall()?;
         // The kernel first: a table it refuses is never recorded.
-        self.apply_firewall(firewall)?;
+        tables.apply(firewall, &self.shared.config)?;
         let what = crate::system::describe(&before, firewall);
         let recorded = {
             let mut store = self.store();
@@ -966,9 +999,10 @@ impl Daemon {
             })
         };
         if let Err(error) = recorded {
-            let _ = self.apply_firewall(&before);
+            let _ = tables.apply(&before, &self.shared.config);
             return Err(error.into());
         }
+        drop(tables);
         let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
         trial.generation += 1;
         trial.pending = None;
