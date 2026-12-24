@@ -166,6 +166,9 @@ pub struct Daemon {
     pub approvals: crate::approvals::Approvals,
 }
 
+/// Who the history says reverted a change that was on trial.
+const NOT_CONFIRMED: &str = "daemon (not confirmed)";
+
 /// The tables the daemon has in place, and puts back when someone removes them.
 struct Tables {
     /// False once they are taken out for good.
@@ -174,12 +177,25 @@ struct Tables {
     system: Option<snitchhiker_core::system::Firewall>,
 }
 
-/// A system firewall change on trial: reverted to `previous` at `reverts_at_ms` unless confirmed first.
+/// The timer of a system firewall change on trial. The store has the firewall to go back to.
 #[derive(Default)]
 struct Trial {
     /// Counts trials, so a timer only reverts its own.
     generation: u64,
-    pending: Option<(u64, snitchhiker_core::system::Firewall)>,
+    /// When the change is reverted (Unix ms) unless confirmed first.
+    pending: Option<u64>,
+}
+
+/// The system firewall as last set. A change still on trial when the daemon ended was never confirmed: the one before
+/// it is back.
+fn settled_firewall(store: &mut Store) -> Result<snitchhiker_core::system::Firewall, Error> {
+    if let Some(previous) = store.system_trial()? {
+        warn!("the system firewall change wasn't confirmed before the daemon ended: reverting it");
+        let what = crate::system::describe(&store.system_firewall()?, &previous);
+        let batch = store.batch(NOT_CONFIRMED, now_ms())?;
+        store.atomically(|s| s.put_system_firewall(&previous, &what, &batch))?;
+    }
+    Ok(store.system_firewall()?)
 }
 
 impl Tables {
@@ -307,7 +323,7 @@ impl Daemon {
                 .spawn(move || write_loop(&shared, &store, &receiver))?;
         }
         check_marker(&shared, &store.lock());
-        let firewall = store.lock().system_firewall()?;
+        let firewall = settled_firewall(&mut store.lock())?;
         let tables = Mutex::new(Tables::with_system(&firewall, &shared.config));
         let daemon = Arc::new(Self {
             shared,
@@ -975,6 +991,10 @@ impl Daemon {
         let mut tables = self.tables();
         let firewall = self.store().system_firewall()?;
         tables.apply(&firewall, &self.shared.config)?;
+        // An undo ends the trial of what it undid.
+        if self.store().system_trial()?.is_none() {
+            self.trial(None);
+        }
         Ok(())
     }
 
@@ -986,65 +1006,104 @@ impl Daemon {
         app: &str,
         revert_after: Option<Duration>,
     ) -> Result<u64, Error> {
-        // Until it is recorded: the kernel and the store get the same one of two changes made at once.
         let mut tables = self.tables();
-        let before = self.store().system_firewall()?;
+        self.change_system(&mut tables, firewall, app, revert_after.is_some())?;
+        let Some(after) = revert_after else {
+            return Ok(0);
+        };
+        let reverts_at_ms = now_ms() + u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+        let generation = self.trial(Some(reverts_at_ms));
+        drop(tables);
+        let daemon = Arc::clone(self);
+        thread::Builder::new()
+            .name("system-trial".to_owned())
+            .spawn(move || {
+                thread::sleep(after);
+                let mut tables = daemon.tables();
+                if daemon
+                    .trial
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .generation
+                    == generation
+                {
+                    daemon.revert_system(&mut tables);
+                }
+            })?;
+        Ok(reverts_at_ms)
+    }
+
+    /// Changes the system firewall in the kernel and in the store. `tables` is held through both: they get the same one
+    /// of two changes made at once.
+    fn change_system(
+        &self,
+        tables: &mut Tables,
+        firewall: &snitchhiker_core::system::Firewall,
+        app: &str,
+        on_trial: bool,
+    ) -> Result<(), Error> {
+        let (before, tried_over) = {
+            let store = self.store();
+            (store.system_firewall()?, store.system_trial()?)
+        };
         // The kernel first: a table it refuses is never recorded.
         tables.apply(firewall, &self.shared.config)?;
         let what = crate::system::describe(&before, firewall);
+        // A trial after another one, not confirmed either: both go back to what was there before the first.
+        let previous = tried_over.as_ref().unwrap_or(&before);
         let recorded = {
             let mut store = self.store();
             store.batch(app, now_ms()).and_then(|batch| {
-                store.atomically(|s| s.put_system_firewall(firewall, &what, &batch))
+                store.atomically(|s| {
+                    s.put_system_firewall(firewall, &what, &batch)?;
+                    if on_trial {
+                        s.put_system_trial(previous)?;
+                    }
+                    Ok(())
+                })
             })
         };
         if let Err(error) = recorded {
             let _ = tables.apply(&before, &self.shared.config);
             return Err(error.into());
         }
-        drop(tables);
-        let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
-        trial.generation += 1;
-        trial.pending = None;
-        let Some(after) = revert_after else {
-            return Ok(0);
-        };
-        let reverts_at_ms = now_ms() + u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
-        trial.pending = Some((reverts_at_ms, before));
-        let generation = trial.generation;
-        drop(trial);
-        let daemon = Arc::clone(self);
-        thread::Builder::new()
-            .name("system-trial".to_owned())
-            .spawn(move || {
-                thread::sleep(after);
-                daemon.revert_system(generation);
-            })?;
-        Ok(reverts_at_ms)
+        self.trial(None);
+        Ok(())
     }
 
-    /// Reverts trial `generation` if it is still waiting.
-    fn revert_system(self: &Arc<Self>, generation: u64) {
-        let previous = {
-            let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
-            if trial.generation != generation {
-                return;
-            }
-            trial.pending.take()
-        };
-        if let Some((_, previous)) = previous {
+    /// Ends the timer of the trial there was, and has `reverts_at_ms` be the next one's. Returns its generation.
+    fn trial(&self, reverts_at_ms: Option<u64>) -> u64 {
+        let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
+        trial.generation += 1;
+        trial.pending = reverts_at_ms;
+        trial.generation
+    }
+
+    /// Puts back the system firewall there was before the one on trial, if one is.
+    fn revert_system(&self, tables: &mut Tables) {
+        let previous = self.store().system_trial();
+        let reverted = previous.map_err(Error::from).and_then(|previous| {
+            let Some(previous) = previous else {
+                return Ok(());
+            };
             warn!("the system firewall change wasn't confirmed in time: reverting it");
-            if let Err(error) = self.set_system(&previous, "daemon (not confirmed)", None) {
-                error!(%error, "reverting the system firewall");
-            }
+            self.change_system(tables, &previous, NOT_CONFIRMED, false)
+        });
+        if let Err(error) = reverted {
+            error!(%error, "reverting the system firewall");
         }
     }
 
     /// Confirms the change on trial; false when none waits.
-    pub fn confirm_system(&self) -> bool {
-        let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
-        trial.generation += 1;
-        trial.pending.take().is_some()
+    pub fn confirm_system(&self) -> Result<bool, Error> {
+        // No other change starts a trial meanwhile.
+        let _tables = self.tables();
+        if self.system_reverts_at() == 0 {
+            return Ok(false);
+        }
+        self.store().end_system_trial()?;
+        self.trial(None);
+        Ok(true)
     }
 
     /// When the change on trial reverts (Unix ms); 0 for none.
@@ -1053,8 +1112,7 @@ impl Daemon {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pending
-            .as_ref()
-            .map_or(0, |(at, _)| *at)
+            .unwrap_or(0)
     }
 
     /// Applies the policy as the store has it (after a client changed it, or an undo).
@@ -1130,6 +1188,8 @@ impl Daemon {
             self.leave_tables();
             remove_tables(&self.table.name);
         } else {
+            // Nobody could confirm it, or be let back in, until then.
+            self.revert_system(&mut self.tables());
             info!("fail = closed: the tables stay until the daemon is back");
         }
         info!(

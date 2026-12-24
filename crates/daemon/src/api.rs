@@ -612,10 +612,10 @@ fn get_system_firewall(daemon: &Daemon) -> v1::response::Result {
 }
 
 fn confirm_system_firewall(daemon: &Daemon) -> v1::response::Result {
-    if daemon.confirm_system() {
-        v1::response::Result::Done(v1::Done {})
-    } else {
-        error(v1::ErrorCode::NotFound, "no change waits to be confirmed")
+    match daemon.confirm_system() {
+        Ok(true) => v1::response::Result::Done(v1::Done {}),
+        Ok(false) => error(v1::ErrorCode::NotFound, "no change waits to be confirmed"),
+        Err(e) => internal(e),
     }
 }
 

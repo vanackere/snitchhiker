@@ -406,6 +406,15 @@ pub struct Event {
     pub interface: Option<std::sync::Arc<str>>,
 }
 
+/// The system firewall on trial and the one to go back to unless it is confirmed (one row, or none). Not a migration: a
+/// database that counts one the other releases of the daemon don't have would miss theirs of the same index.
+const SYSTEM_TRIAL: &str = "
+CREATE TABLE IF NOT EXISTS system_trial (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tried TEXT NOT NULL,
+    previous TEXT NOT NULL
+)";
+
 /// Named statements; the only SQL the daemon runs.
 pub const STATEMENTS: &[(&str, &str)] = &[
     ("folders.all", "SELECT id, parent, name, enabled, scope FROM folders"),
@@ -422,6 +431,16 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("policy.get", "SELECT overrides FROM policy WHERE id = 1"),
     ("node.epoch", "SELECT epoch FROM node WHERE id = 1"),
     ("system.get", "SELECT firewall FROM system_firewall WHERE id = 1"),
+    // A daemon that doesn't know of trials may have changed the firewall since.
+    (
+        "system_trial.get",
+        "SELECT previous FROM system_trial JOIN system_firewall USING (id) WHERE id = 1 AND tried = firewall",
+    ),
+    (
+        "system_trial.put",
+        "INSERT INTO system_trial (id, tried, previous) SELECT id, firewall, ?1 FROM system_firewall WHERE id = 1",
+    ),
+    ("system_trial.delete", "DELETE FROM system_trial WHERE id = 1"),
     (
         "alerts.insert",
         "INSERT INTO alerts (time_ms, kind, title, body, rule) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1637,6 +1656,7 @@ impl Store {
             )?;
             transaction.commit()?;
         }
+        connection.execute_batch(SYSTEM_TRIAL)?;
         let totals_hour: Option<i64> = connection
             .prepare_cached(sql("totals_hour.get")?)?
             .query_row([], |row| row.get(0))
@@ -1940,23 +1960,50 @@ impl Store {
 
     /// The system firewall: as last set, or the defaults.
     pub fn system_firewall(&self) -> Result<Firewall, Error> {
-        let text: Option<String> = self
-            .connection
-            .prepare_cached(sql("system.get")?)?
-            .query_row([], |row| row.get(0))
-            .optional()?;
-        text.map_or_else(
-            || Ok(snitchhiker_core::system::defaults()),
-            |text| {
-                serde_json::from_str(&text).map_err(|e| Error::Corrupt {
-                    what: "the system firewall",
-                    error: e.to_string(),
-                })
-            },
-        )
+        Ok(self
+            .firewall("system.get")?
+            .unwrap_or_else(snitchhiker_core::system::defaults))
     }
 
-    /// Keeps `firewall` as the system firewall, recording the change (`what`) in `batch`.
+    /// The firewall to go back to, while a change of it is on trial.
+    pub fn system_trial(&self) -> Result<Option<Firewall>, Error> {
+        self.firewall("system_trial.get")
+    }
+
+    /// Puts the firewall just kept on trial: `previous` is the one to go back to.
+    pub fn put_system_trial(&self, previous: &Firewall) -> Result<(), Error> {
+        self.connection
+            .prepare_cached(sql("system_trial.put")?)?
+            .execute(params![json(previous)])?;
+        Ok(())
+    }
+
+    /// The firewall is no longer on trial.
+    pub fn end_system_trial(&self) -> Result<(), Error> {
+        self.connection
+            .prepare_cached(sql("system_trial.delete")?)?
+            .execute([])?;
+        Ok(())
+    }
+
+    /// The firewall the statement `name` finds.
+    fn firewall(&self, name: &'static str) -> Result<Option<Firewall>, Error> {
+        let text: Option<String> = self
+            .connection
+            .prepare_cached(sql(name)?)?
+            .query_row([], |row| row.get(0))
+            .optional()?;
+        text.map(|text| {
+            serde_json::from_str(&text).map_err(|e| Error::Corrupt {
+                what: "the system firewall",
+                error: e.to_string(),
+            })
+        })
+        .transpose()
+    }
+
+    /// Keeps `firewall` as the system firewall, recording the change (`what`) in `batch`. Ends the trial of the one
+    /// before.
     pub fn put_system_firewall(
         &self,
         firewall: &Firewall,
@@ -1968,6 +2015,7 @@ impl Store {
         self.connection
             .prepare_cached(sql("system.put")?)?
             .execute(params![after])?;
+        self.end_system_trial()?;
         self.record_change(batch, SYSTEM, 0, Some(&before), Some(&after), what)
     }
 

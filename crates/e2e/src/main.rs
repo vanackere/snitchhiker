@@ -179,6 +179,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::a_table_removed_during_the_start_is_put_back,
     ),
     (
+        "daemon/a-firewall-on-trial-doesnt-outlive-the-daemon",
+        daemon::a_firewall_on_trial_doesnt_outlive_the_daemon,
+    ),
+    (
         "daemon/turning-the-system-firewall-off-is-no-tampering",
         daemon::turning_the_system_firewall_off_is_no_tampering,
     ),

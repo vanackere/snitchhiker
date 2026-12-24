@@ -665,6 +665,72 @@ pub fn a_table_removed_during_the_start_is_put_back() -> Result<(), String> {
     )
 }
 
+/// The daemon dies, as when the machine is reset, while a firewall change is on trial: the previous one is back at the
+/// next start. A confirmed one stays.
+pub fn a_firewall_on_trial_doesnt_outlive_the_daemon() -> Result<(), String> {
+    let settings = "mode = \"monitor\"\n";
+    let mut daemon = Running::start("trial-restart", settings)?;
+    let path = "/tmp/snitchhiker-trial.toml";
+    std::fs::write(
+        path,
+        "enabled = true\ninput = \"accept\"\nforward = \"accept\"\nrules = []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let installed =
+        || Ok::<_, String>(run("nft", &["list", "tables"])?.contains("snitchhiker_system"));
+    let on_trial =
+        |daemon: &Running, secs: &str| daemon.cli(&["system", "import", "--trial", secs, path]);
+    // On trial over another one on trial: what comes back is what there was before both.
+    let mut restarted = Vec::new();
+    for confirmed in [false, true] {
+        on_trial(&daemon, "300")?;
+        on_trial(&daemon, "300")?;
+        if confirmed {
+            daemon.cli(&["system", "confirm"])?;
+        }
+        let during = installed()?;
+        daemon.kill()?;
+        daemon.restart(settings)?;
+        restarted.push((during, installed()?));
+    }
+    daemon.cli(&["system", "off"])?;
+    on_trial(&daemon, "10")?;
+    on_trial(&daemon, "10")?;
+    thread::sleep(Duration::from_secs(12));
+    let timed_out = installed()?;
+    // Undone, and turned on for good before the time is up: no trial is left to revert.
+    on_trial(&daemon, "10")?;
+    let history = daemon.cli(&["history", "--limit", "1"])?;
+    let change = history.split_whitespace().next().unwrap_or_default();
+    daemon.cli(&["undo", change])?;
+    let undone = installed()?;
+    daemon.cli(&["system", "on"])?;
+    thread::sleep(Duration::from_secs(12));
+    let kept = installed()?;
+    // fail = closed keeps the tables when the daemon stops, but not one on trial.
+    let closed = "mode = \"monitor\"\nfail = \"closed\"\n";
+    daemon.restart(closed)?;
+    daemon.cli(&["system", "off"])?;
+    on_trial(&daemon, "300")?;
+    daemon.stop()?;
+    let stopped = installed()?;
+    daemon.restart(settings)?;
+    let history = daemon.cli(&["history", "--limit", "20"])?;
+    daemon.stop()?;
+    check(
+        restarted == [(true, false), (true, true)]
+            && !timed_out
+            && !undone
+            && kept
+            && !stopped
+            && history.matches("not confirmed").count() == 3,
+        "a firewall on trial outlived it, or one that wasn't on trial was reverted",
+        &format!(
+            "restarted, unconfirmed then confirmed (on trial, after): {restarted:?}, timed out {timed_out}, undone {undone}, kept {kept}, stopped {stopped}\n{history}"
+        ),
+    )
+}
+
 /// The system firewall turned off by the user stays off, and isn't taken for a table someone else removed.
 pub fn turning_the_system_firewall_off_is_no_tampering() -> Result<(), String> {
     let mut daemon = Running::start("system-off", "mode = \"monitor\"\n")?;
