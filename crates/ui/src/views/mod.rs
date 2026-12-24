@@ -24,3 +24,4 @@ pub mod settings;
 pub mod status;
 pub mod system;
 pub mod text;
+pub mod title_bar;

@@ -39,10 +39,12 @@ pub struct PromptWindow {
     current: Option<Key>,
 }
 
-/// The window's size at first: room for a card with its fields on one line. It can be resized; what doesn't fit
-/// scrolls.
+/// The window's size at first: room for a card with its fields on one line, below a title bar of its own. It can be
+/// resized; what doesn't fit scrolls.
 const WIDTH: f32 = 660.;
-const HEIGHT: f32 = 340.;
+const HEIGHT: f32 = 374.;
+
+const TITLE: &str = "Snitchhiker: a connection waits";
 
 /// Opens the prompt window for `sources`' prompts: an ordinary window, placed by the window manager.
 pub fn open(sources: Vec<Source>, cx: &mut gpui::App) -> Option<gpui::WindowHandle<Root>> {
@@ -55,7 +57,7 @@ pub fn open(sources: Vec<Source>, cx: &mut gpui::App) -> Option<gpui::WindowHand
         ))),
         window_min_size: Some(size(px(420.), px(260.))),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("Snitchhiker: a connection waits".into()),
+            title: Some(TITLE.into()),
             ..gpui::TitlebarOptions::default()
         }),
         focus: false,
@@ -154,7 +156,7 @@ impl PromptWindow {
 }
 
 impl Render for PromptWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let at = self
             .cards
@@ -167,6 +169,7 @@ impl Render for PromptWindow {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .children(crate::views::title_bar::title_bar(TITLE, window, cx))
             .child(
                 div()
                     .id("prompt-window")

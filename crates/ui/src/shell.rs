@@ -362,7 +362,7 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         // With this machine's node alone there is nothing to choose: no column (Add node is on the Devices page).
         let column = v_flex()
@@ -433,11 +433,22 @@ impl Render for Shell {
                 |n| n.app.clone().into_any_element(),
             )
         };
-        h_flex()
+        v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .when(self.nodes.len() > 1, |shell| shell.child(column))
-            .child(div().flex_1().min_w_0().h_full().child(main))
+            .children(crate::views::title_bar::title_bar(
+                "Snitchhiker",
+                window,
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .when(self.nodes.len() > 1, |shell| shell.child(column))
+                    .child(div().flex_1().min_w_0().h_full().child(main)),
+            )
     }
 }
