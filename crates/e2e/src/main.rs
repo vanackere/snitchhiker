@@ -54,6 +54,10 @@ const SCENARIOS: &[Scenario] = &[
         "queue/goes-on-after-overflow",
         queue::goes_on_after_overflow,
     ),
+    (
+        "queue/bound-under-traffic-holds-nothing-unknown",
+        queue::bound_under_traffic_holds_nothing_unknown,
+    ),
     ("attribution/tcp-v4", attribution::tcp_v4),
     ("attribution/tcp-v6", attribution::tcp_v6),
     ("attribution/udp-sendto", attribution::udp_sendto),

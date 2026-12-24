@@ -245,7 +245,8 @@ impl Daemon {
                 })?;
         }
         if let Some(number) = shared.config.dns_queue() {
-            let queue = Queue::bind_copying(number, DNS_COPY).map_err(queue_error(number))?;
+            let queue = Queue::bind_copying(number, DNS_COPY, Verdict::Accept)
+                .map_err(queue_error(number))?;
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("dns".to_owned())
@@ -1151,7 +1152,7 @@ fn bind_queues(
     for offset in 0..config.queues {
         let number = config.queue + offset;
         // The start of a connection's first data too: what names it (`late`).
-        let queue = Queue::bind_copying(number, snitchhiker_netfilter::queue::START)
+        let queue = Queue::bind_copying(number, snitchhiker_netfilter::queue::START, Verdict::Drop)
             .map_err(queue_error(number))?;
         writers.push(queue.verdict_writer()?);
         queues.push(queue);

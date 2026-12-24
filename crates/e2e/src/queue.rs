@@ -264,7 +264,8 @@ fn accept_only(queue: &mut Queue, port: u16, wait: Duration) -> Result<bool, Str
 
 /// An unprivileged program can overflow the queue's socket; the queue goes on.
 pub fn goes_on_after_overflow() -> Result<(), String> {
-    let mut queue = Queue::bind_copying(0, START).map_err(|e| format!("binding queue 0: {e}"))?;
+    let mut queue = Queue::bind_copying(0, START, Verdict::Drop)
+        .map_err(|e| format!("binding queue 0: {e}"))?;
     let _table = Installed::new(true)?;
     let Output { status, stderr, .. } = Command::new("runuser")
         .args(["-u", "mallory", "--", "python3", "-c", FLOOD])
@@ -286,4 +287,52 @@ pub fn goes_on_after_overflow() -> Result<(), String> {
     let found = format!("{lost} packets lost, connected {connected} after {took:?}");
     check(held, "a later connection wasn't held", &found)?;
     check(connected, "a later connection wasn't accepted", &found)
+}
+
+/// Packets queue 0 holds for a verdict.
+fn held() -> Option<u64> {
+    std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue")
+        .ok()?
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|fields| fields.first() == Some(&"0"))
+        .and_then(|fields| fields.get(2)?.parse().ok())
+}
+
+/// A queue bound while its table is already in place and connections are made (a restart with `fail = closed`): every
+/// packet it is given can be decided, none stays held without the daemon knowing.
+pub fn bound_under_traffic_holds_nothing_unknown() -> Result<(), String> {
+    let _table = Installed::new(true)?;
+    for round in 0..30 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let sender = thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok(socket) = std::net::UdpSocket::bind("127.0.0.1:0") else {
+                        continue;
+                    };
+                    let _ = socket.set_nonblocking(true);
+                    for port in 20000..20050 {
+                        let _ = socket.send_to(b"x", ("127.0.0.1", port));
+                    }
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(5));
+        let queue = Queue::bind(0);
+        stop.store(true, Ordering::Relaxed);
+        sender
+            .join()
+            .map_err(|_| "the sending thread panicked".to_owned())?;
+        let mut queue = queue.map_err(|e| format!("binding queue 0: {e}"))?;
+        accept_only(&mut queue, 0, Duration::from_millis(50))?;
+        let held = held();
+        check(
+            held == Some(0),
+            "packets are held that the queue's reader was never given",
+            &format!("round {round}: {held:?}"),
+        )?;
+    }
+    Ok(())
 }
