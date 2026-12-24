@@ -30,8 +30,12 @@ use tracing::{debug, info, warn};
 
 use crate::runtime::{Daemon, Shared};
 
-/// Where named namespaces are mounted.
-const NAMED: &str = "/run/netns";
+/// Where named namespaces are mounted, as init sees it. The service has mounts of its own, and `ip netns` cuts the
+/// directory's from those it was copied from: a namespace added later may never show there.
+const NAMED: &str = "/proc/1/root/run/netns";
+
+/// Init's mounts, which signal their changes.
+const MOUNTS: &str = "/proc/1/mountinfo";
 
 /// How a managed namespace is entered, and what says it ended.
 enum Source {
@@ -225,10 +229,10 @@ fn named_namespaces() -> Vec<(String, PathBuf, u64)> {
         .collect()
 }
 
-/// Follows mounts and unmounts under [`NAMED`]: `/proc/self/mountinfo` signals each change of the mount table.
+/// Follows mounts and unmounts under [`NAMED`].
 fn watch_named(namespaces: &Namespaces) -> std::io::Result<()> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    let mountinfo = std::fs::File::open("/proc/self/mountinfo")?;
+    let mountinfo = std::fs::File::open(MOUNTS)?;
     namespaces.sync_named();
     loop {
         let mut fds = [PollFd::new(mountinfo.as_fd(), PollFlags::POLLPRI)];

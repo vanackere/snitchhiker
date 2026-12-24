@@ -388,6 +388,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_name_for_the_hosts_namespace_leaves_its_table,
     ),
     (
+        "containers/the-packaged-service-sees-the-first-named-namespace",
+        containers::the_packaged_service_sees_the_first_named_namespace,
+    ),
+    (
         "containers/a-vm-on-a-bridge-is-decided-by-its-name",
         containers::a_vm_on_a_bridge_is_decided_by_its_name,
     ),

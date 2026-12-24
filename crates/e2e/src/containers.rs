@@ -570,6 +570,33 @@ pub fn a_name_for_the_hosts_namespace_leaves_its_table() -> Result<(), String> {
     )
 }
 
+/// The packaged service, which has mounts of its own, started before anything was mounted under `/run/netns`: the
+/// first `ip netns add` mounts that directory too, and the namespace is decided inside all the same.
+pub fn the_packaged_service_sees_the_first_named_namespace() -> Result<(), String> {
+    let _ = run("systemctl", &["stop", "snitchhikerd"]);
+    while run("umount", &["-l", "/run/netns"]).is_ok() {}
+    run("systemctl", &["start", "snitchhikerd"])?;
+    let added = run("ip", &["netns", "add", "e2e-first"]);
+    thread::sleep(Duration::from_secs(1));
+    let tables = run(
+        "ip",
+        &["netns", "exec", "e2e-first", "nft", "list", "tables"],
+    );
+    let deleted = run("ip", &["netns", "del", "e2e-first"]);
+    let log = run(
+        "journalctl",
+        &["-u", "snitchhikerd", "--no-pager", "-n", "10"],
+    );
+    run("systemctl", &["stop", "snitchhikerd"])?;
+    added?;
+    deleted?;
+    check(
+        tables.as_ref().is_ok_and(|t| t.contains("snitchhiker")),
+        "the daemon doesn't decide inside the namespace",
+        &format!("{tables:?}\n{}", log.unwrap_or_default()),
+    )
+}
+
 /// What stands in for a VM: a process holding a tap on a bridge, sending a TCP SYN through it as a guest would, and
 /// started with QEMU's command line (its name and UUID), as libvirt starts QEMU.
 const TAP_VM: &str = r#"
